@@ -6,14 +6,12 @@ use std::sync::{
     atomic::{AtomicBool, Ordering::Relaxed},
 };
 
-use cpal::{
-    FromSample, Host, SampleFormat, SizedSample, Stream, StreamConfig,
-    traits::{DeviceTrait, HostTrait, StreamTrait},
-};
+use cpal::{Host, Stream};
 
 use crate::{
     audio::Capture,
     dsp::{Shared, db_to_linear},
+    playback::{Resampler, Source, play},
     voice::{Settings, Voice},
 };
 
@@ -46,7 +44,9 @@ impl Preview {
         if sound.len() == total {
             let after = Arc::new(AtomicBool::new(true));
             let sound = std::mem::take(sound);
-            let stream = play(host, sound, *sample_rate, shared.clone(), after.clone())?;
+            let make =
+                |to| Player::new(sound, *sample_rate, to, shared.clone(), after.clone());
+            let stream = play(host, make, Arc::default())?;
             *self = Self::Playing { _stream: stream, after };
         }
         Ok(())
@@ -62,53 +62,6 @@ impl Preview {
     }
 }
 
-fn play(
-    host: &Host,
-    sound: Vec<f32>,
-    sample_rate: u32,
-    shared: Arc<Shared>,
-    after: Arc<AtomicBool>,
-) -> Result<Stream, String> {
-    let fail = |e: cpal::Error| format!("Não foi possível tocar o teste: {e}");
-    let device = host.default_output_device().ok_or("Nenhuma saída de som encontrada.")?;
-    let supported = device.default_output_config().map_err(fail)?;
-    let format = supported.sample_format();
-    let config: StreamConfig = supported.into();
-    let player = Player::new(sound, sample_rate, config.sample_rate, shared, after);
-    let stream = match format {
-        SampleFormat::F32 => build::<f32>(&device, config, player),
-        SampleFormat::I16 => build::<i16>(&device, config, player),
-        SampleFormat::I24 => build::<cpal::I24>(&device, config, player),
-        SampleFormat::I32 => build::<i32>(&device, config, player),
-        other => return Err(format!("Saída de som não suportada: {other}")),
-    }
-    .map_err(fail)?;
-    stream.play().map_err(fail)?;
-    Ok(stream)
-}
-
-fn build<T>(
-    device: &cpal::Device,
-    config: StreamConfig,
-    mut player: Player,
-) -> Result<Stream, cpal::Error>
-where
-    T: SizedSample + FromSample<f32>,
-{
-    let channels = config.channels as usize;
-    device.build_output_stream(
-        config,
-        move |data: &mut [T], _: &_| {
-            player.update();
-            for frame in data.chunks_mut(channels) {
-                frame.fill(T::from_sample(player.next()));
-            }
-        },
-        |_| {},
-        None,
-    )
-}
-
 struct Player {
     sound: Vec<f32>,
     pos: usize,
@@ -117,10 +70,7 @@ struct Player {
     shared: Arc<Shared>,
     after: Arc<AtomicBool>,
     settings: Settings,
-    // Converte da taxa do microfone para a da saída por interpolação linear.
-    step: f32,
-    fraction: f32,
-    pair: [f32; 2],
+    resampler: Resampler,
 }
 
 impl Player {
@@ -148,12 +98,12 @@ impl Player {
             shared,
             after,
             settings,
-            step: from as f32 / to as f32,
-            fraction: 0.0,
-            pair: [0.0; 2],
+            resampler: Resampler::new(from, to),
         }
     }
+}
 
+impl Source for Player {
     fn update(&mut self) {
         self.gain = db_to_linear(self.shared.gain_db.get());
         // Os mesmos ajustes da janela, mas quem liga e desliga é o teste.
@@ -163,15 +113,12 @@ impl Player {
     }
 
     fn next(&mut self) -> f32 {
-        self.fraction += self.step;
-        while self.fraction >= 1.0 {
-            self.fraction -= 1.0;
-            let x = self.sound[self.pos] * self.gain;
-            self.pos = (self.pos + 1) % self.sound.len();
-            self.pair = [self.pair[1], self.voice.run(x)];
-        }
-        let [a, b] = self.pair;
-        (a + (b - a) * self.fraction).clamp(-1.0, 1.0)
+        let Self { sound, pos, voice, gain, resampler, .. } = self;
+        resampler.next(|| {
+            let x = sound[*pos] * *gain;
+            *pos = (*pos + 1) % sound.len();
+            voice.run(x)
+        })
     }
 }
 

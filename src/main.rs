@@ -2,13 +2,14 @@
 
 mod audio;
 mod dsp;
+mod playback;
 mod preview;
 mod recorder;
 mod tray;
 mod voice;
 
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
@@ -16,6 +17,7 @@ use std::{
 use audio::{Capture, Mic};
 use dsp::{GAIN_MAX_DB, GAIN_MIN_DB, Shared, linear_to_db};
 use eframe::egui::{self, Color32, RichText};
+use playback::Playback;
 use preview::Preview;
 use recorder::Event;
 use tray::{Action, Tray};
@@ -45,7 +47,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([360.0, 540.0])
             .with_icon(tray::window_icon())
-            .with_min_inner_size([320.0, 540.0]),
+            .with_min_inner_size([340.0, 540.0]),
         #[cfg(target_os = "linux")]
         event_loop_builder: Some(Box::new(prefer_x11)),
         ..Default::default()
@@ -82,6 +84,7 @@ struct App {
     last_check: Instant,
     tuning: bool, // tela de ajustes da voz
     preview: Option<Preview>,
+    playback: Option<Playback>,
 }
 
 impl App {
@@ -107,6 +110,7 @@ impl App {
             last_check: Instant::now(),
             tuning: false,
             preview: None,
+            playback: None,
         };
         app.refresh();
         app
@@ -185,12 +189,21 @@ impl App {
         } else {
             let name = chrono::Local::now().format("Gravação %Y-%m-%d %H-%M-%S.wav").to_string();
             c.recorder.start(self.folder.join(name));
+            self.playback = None; // para não gravar o próprio som
             self.message = None;
             self.recording = true;
         }
     }
 
     fn poll(&mut self, dt: f32) {
+        if let Some(p) = &self.playback {
+            if p.failed() {
+                self.message = Some(("A saída de som parou de funcionar.".into(), true));
+            }
+            if p.failed() || p.finished() {
+                self.playback = None;
+            }
+        }
         let Some(c) = &mut self.capture else { return };
         if let Some(p) = &mut self.preview
             && let Err(e) = p.poll(c, &self.host, &self.shared)
@@ -349,8 +362,7 @@ impl App {
                 on.store(value, Relaxed);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let text = RichText::new("Ajustes").color(TEXT);
-                if ui.add(egui::Button::new(text).frame(false)).clicked() {
+                if ui.button("Ajustes da voz").clicked() {
                     self.tuning = true;
                 }
             });
@@ -410,6 +422,7 @@ impl App {
                 ui.label("Grava 5 segundos e repete para você comparar.");
                 if start && let Some(c) = &mut self.capture {
                     self.message = None;
+                    self.playback = None;
                     self.preview = Some(Preview::start(c));
                 }
             }
@@ -453,30 +466,46 @@ impl App {
             if wide(&mut cols[0], true, text, muted).clicked() {
                 self.shared.muted.store(!muted, Relaxed);
             }
-            let last = self.last_saved.clone();
-            if wide(&mut cols[1], last.is_some(), "Ouvir", false)
-                .on_hover_text("Abre a última gravação")
+            let playing = self.playback.is_some();
+            let can_play = self.last_saved.is_some() && !self.recording;
+            let text = if playing { "Parar" } else { "Ouvir" };
+            if wide(&mut cols[1], can_play, text, playing)
+                .on_hover_text("Toca a última gravação")
                 .clicked()
-                && let Some(path) = last
             {
-                self.open(&path);
+                self.toggle_playback();
             }
             if wide(&mut cols[2], true, "Pasta", false)
                 .on_hover_text(self.folder.display().to_string())
                 .clicked()
             {
-                let folder = self.folder.clone();
-                match std::fs::create_dir_all(&folder) {
-                    Ok(()) => self.open(&folder),
-                    Err(e) => self.message = Some((format!("Não foi possível abrir: {e}"), true)),
-                }
+                self.open_folder();
             }
         });
     }
 
-    fn open(&mut self, path: &Path) {
-        if let Err(e) = open::that_detached(path) {
-            self.message = Some((format!("Não foi possível abrir: {e}"), true));
+    /// Toca dentro do programa, sem depender de outro aplicativo instalado.
+    fn toggle_playback(&mut self) {
+        if self.playback.take().is_some() {
+            return;
+        }
+        let Some(path) = &self.last_saved else { return };
+        match Playback::start(&self.host, path) {
+            Ok(p) => {
+                self.playback = Some(p);
+                self.message = None;
+            }
+            Err(e) => self.message = Some((e, true)),
+        }
+    }
+
+    fn open_folder(&mut self) {
+        let opened = std::fs::create_dir_all(&self.folder)
+            .and_then(|_| open::that_detached(&self.folder));
+        if let Err(e) = opened {
+            eprintln!("Não foi possível abrir a pasta: {e}");
+            let text = format!("Não consegui abrir a pasta. Ela fica em {}", self.folder.display());
+            self.message = Some((text, true));
         }
     }
 }
@@ -615,12 +644,14 @@ impl eframe::App for App {
             ui.add_space(20.0);
             ui.vertical_centered(|ui| {
                 self.dial(ui, muted, clipping);
-                let seconds = match &self.capture {
-                    Some(c) if self.recording => c.recorder.seconds() as u64,
+                let seconds = match (&self.capture, &self.playback) {
+                    (Some(c), _) if self.recording => c.recorder.seconds() as u64,
+                    (_, Some(p)) => p.seconds(),
                     _ => 0,
                 };
                 let time = format!("{:02}:{:02}", seconds / 60, seconds % 60);
-                let color = if self.recording { TEXT } else { FAINT };
+                let active = self.recording || self.playback.is_some();
+                let color = if active { TEXT } else { FAINT };
                 ui.label(RichText::new(time).size(28.0).color(color));
                 // Uma linha só para avisos; os que pedem ação vêm primeiro.
                 let (text, color) = match &self.message {
