@@ -3,6 +3,7 @@
 mod audio;
 mod dsp;
 mod recorder;
+mod tray;
 
 use std::{
     path::{Path, PathBuf},
@@ -14,6 +15,7 @@ use audio::{Capture, Mic};
 use dsp::{GAIN_MAX_DB, GAIN_MIN_DB, Shared, linear_to_db};
 use eframe::egui::{self, Color32, RichText};
 use recorder::Event;
+use tray::{Action, Tray};
 
 const BACKGROUND: Color32 = Color32::from_rgb(17, 16, 31);
 const SURFACE: Color32 = Color32::from_rgb(35, 33, 60);
@@ -39,16 +41,30 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([360.0, 500.0])
+            .with_icon(tray::window_icon())
             .with_min_inner_size([320.0, 500.0]),
+        #[cfg(target_os = "linux")]
+        event_loop_builder: Some(Box::new(prefer_x11)),
         ..Default::default()
     };
     eframe::run_native("Microfone", options, Box::new(|cc| {
         theme(&cc.egui_ctx);
-        Ok(Box::new(App::new()))
+        Ok(Box::new(App::new(&cc.egui_ctx)))
     }))
 }
 
+/// No Wayland um programa não pode restaurar a própria janela minimizada, o que
+/// o ícone da bandeja precisa fazer. Pelo X11 (XWayland) isso funciona.
+#[cfg(target_os = "linux")]
+fn prefer_x11(builder: &mut eframe::EventLoopBuilder<eframe::UserEvent>) {
+    use winit::platform::x11::EventLoopBuilderExtX11;
+    if std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty()) {
+        builder.with_x11();
+    }
+}
+
 struct App {
+    tray: Option<Tray>,
     host: cpal::Host,
     mics: Vec<Mic>,
     selected: Option<String>,
@@ -64,12 +80,14 @@ struct App {
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(ctx: &egui::Context) -> Self {
         let folder = directories::UserDirs::new()
             .map(|d| d.audio_dir().or(d.document_dir()).unwrap_or(d.home_dir()).to_owned())
             .unwrap_or_else(|| PathBuf::from("."))
             .join("Microfone");
         let mut app = Self {
+            // Sem bandeja no sistema, o programa funciona do mesmo jeito.
+            tray: Tray::new(ctx).inspect_err(|e| eprintln!("Bandeja indisponível: {e}")).ok(),
             host: audio::host(),
             mics: vec![],
             selected: None,
@@ -387,9 +405,33 @@ fn theme(ctx: &egui::Context) {
 }
 
 impl eframe::App for App {
+    /// Roda mesmo com a janela minimizada, quando `ui` não é chamada.
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.poll(ctx.input(|i| i.stable_dt).min(0.2));
+        while let Some(action) = self.tray.as_ref().and_then(Tray::next_action) {
+            match action {
+                Action::Show => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                Action::Record => self.toggle_recording(),
+                Action::Mute => {
+                    self.shared.muted.fetch_xor(true, Relaxed);
+                }
+                Action::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            }
+        }
+        if let Some(tray) = &mut self.tray {
+            tray.update(tray::State {
+                recording: self.recording,
+                muted: self.shared.muted.load(Relaxed),
+                ready: self.capture.is_some(),
+            });
+        }
+        ctx.request_repaint_after(Duration::from_millis(33));
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        self.poll(ui.input(|i| i.stable_dt).min(0.2));
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
         let muted = self.shared.muted.load(Relaxed);
         let clipping = self.clip_until.is_some_and(|t| t > Instant::now());
         let frame = egui::Frame::new().fill(BACKGROUND).inner_margin(24.0);
