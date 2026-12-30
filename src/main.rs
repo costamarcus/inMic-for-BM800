@@ -3,8 +3,11 @@
 mod audio;
 mod brand;
 mod character;
+#[cfg(target_os = "linux")]
+mod desktop;
 mod dsp;
 mod effects;
+mod instance;
 mod live;
 mod playback;
 mod preview;
@@ -17,7 +20,11 @@ mod voice;
 
 use std::{
     path::PathBuf,
-    sync::{Arc, atomic::Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::Ordering::Relaxed,
+        mpsc::{Receiver, channel},
+    },
     time::{Duration, Instant},
 };
 
@@ -27,6 +34,7 @@ use character::{KNOBS, PRESETS};
 use dsp::{GAIN_MAX_DB, GAIN_MIN_DB, Shared, linear_to_db};
 use effects::Effect;
 use eframe::egui::{self, Color32, RichText};
+use instance::Instance;
 use live::Monitor;
 use playback::Playback;
 use preview::Preview;
@@ -59,8 +67,15 @@ fn main() -> eframe::Result {
         let _ = std::fs::write("diagnostico.txt", report);
         return Ok(());
     }
+    let Some(instance) = Instance::claim() else {
+        return Ok(()); // a janela que já estava aberta vai aparecer
+    };
+    #[cfg(target_os = "linux")]
+    desktop::register();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_title(brand::APP)
+            .with_app_id(brand::ID)
             .with_inner_size([MAIN_WIDTH, 610.0])
             .with_icon(tray::window_icon())
             .with_min_inner_size([340.0, 610.0]),
@@ -72,8 +87,10 @@ fn main() -> eframe::Result {
     let for_app = updater.clone();
     let result = eframe::run_native(brand::APP, options, Box::new(|cc| {
         theme(&cc.egui_ctx);
-        Ok(Box::new(App::new(&cc.egui_ctx, for_app)))
+        Ok(Box::new(App::new(&cc.egui_ctx, for_app, &instance)))
     }));
+    // Antes de abrir a versão nova, para ela não achar que esta continua aberta.
+    drop(instance);
     if let update::State::Ready(ready) = updater.state()
         && let Err(e) = update::finish(&ready)
     {
@@ -129,6 +146,10 @@ struct App {
     stored: String,
     last_store: Instant,
     tray: Option<Tray>,
+    actions: Receiver<Action>,
+    /// A janela está só na bandeja.
+    hidden: bool,
+    was_minimized: bool,
     host: cpal::Host,
     mics: Vec<Mic>,
     selected: Option<String>,
@@ -150,7 +171,13 @@ struct App {
 }
 
 impl App {
-    fn new(ctx: &egui::Context, updater: Updater) -> Self {
+    fn new(ctx: &egui::Context, updater: Updater, instance: &Instance) -> Self {
+        let (tx, actions) = channel();
+        let (show, wake) = (tx.clone(), ctx.clone());
+        instance.listen(move || {
+            let _ = show.send(Action::Show);
+            wake.request_repaint();
+        });
         let shared = Arc::<Shared>::default();
         store::load(&shared);
         updater.check(true);
@@ -165,7 +192,10 @@ impl App {
             stored: store::to_text(&shared),
             last_store: Instant::now(),
             // Sem bandeja no sistema, o programa funciona do mesmo jeito.
-            tray: Tray::new(ctx).inspect_err(|e| eprintln!("Bandeja indisponível: {e}")).ok(),
+            tray: Tray::new(ctx, tx).inspect_err(|e| eprintln!("Bandeja indisponível: {e}")).ok(),
+            actions,
+            hidden: false,
+            was_minimized: false,
             host: audio::host(),
             mics: vec![],
             selected: None,
@@ -292,6 +322,27 @@ impl App {
             self.playback = None; // para não gravar o próprio som
             self.message = None;
             self.recording = true;
+        }
+    }
+
+    /// Ao minimizar, a janela sai da barra de tarefas e fica só na bandeja.
+    fn follow_minimize(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let minimized = ctx.input(|i| i.viewport().minimized) == Some(true);
+        let now = minimized && !self.was_minimized;
+        self.was_minimized = minimized;
+        if !now || self.hidden {
+            return;
+        }
+        if self.tray.as_ref().is_some_and(Tray::visible) {
+            self.hidden = true;
+            self.message.take_if(|(text, _)| text == tray::NEEDS_EXTENSION);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            #[cfg(target_os = "linux")]
+            desktop::withdraw(frame);
+            #[cfg(not(target_os = "linux"))]
+            let _ = frame;
+        } else {
+            self.message = Some((tray::NEEDS_EXTENSION.into(), false));
         }
     }
 
@@ -1076,11 +1127,14 @@ fn theme(ctx: &egui::Context) {
 
 impl eframe::App for App {
     /// Roda mesmo com a janela minimizada, quando `ui` não é chamada.
-    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll(ctx.input(|i| i.stable_dt).min(0.2));
-        while let Some(action) = self.tray.as_ref().and_then(Tray::next_action) {
+        self.follow_minimize(ctx, frame);
+        while let Ok(action) = self.actions.try_recv() {
             match action {
                 Action::Show => {
+                    self.hidden = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
@@ -1152,6 +1206,8 @@ impl eframe::App for App {
                     ui.label(RichText::new(text).color(color));
                     if text == virtual_mic::NEEDS_CABLE {
                         ui.hyperlink_to("Baixar o VB-CABLE", virtual_mic::CABLE_URL);
+                    } else if text == tray::NEEDS_EXTENSION {
+                        ui.hyperlink_to("Abrir a extensão", tray::EXTENSION_URL);
                     }
                 });
             });

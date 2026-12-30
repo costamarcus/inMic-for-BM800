@@ -15,7 +15,7 @@
 - **Funciona em outros programas**, como Discord, OBS e Meet, por meio de um microfone virtual.
 - **Deixa ouvir na hora:** retorno ao vivo no fone e comparação de antes e depois.
 - **Atualiza com um clique** quando sai uma versão nova.
-- **Fica na bandeja do sistema**, com atalhos para gravar e silenciar.
+- **Fica na bandeja do sistema** ao minimizar, com atalhos para gravar e silenciar.
 
 Foi feito para o BM800 ligado por USB, mas aceita qualquer microfone que o sistema reconheça.
 
@@ -39,7 +39,9 @@ cd inMic-for-BM800-*-linux/
 ./inmic
 ```
 
-Precisa de Ubuntu 22.04 ou equivalente mais novo, com PipeWire ou PulseAudio. O microfone virtual usa o comando `pactl`, do pacote `pulseaudio-utils`.
+Na primeira abertura, o inMic entra no menu de aplicativos. Para tirar, apague a pasta do programa e o arquivo `~/.local/share/applications/inmic.desktop`.
+
+Precisa de Ubuntu 22.04 ou equivalente mais novo, com PipeWire ou PulseAudio. O microfone virtual usa o comando `pactl`, do pacote `pulseaudio-utils`. No GNOME, o ícone da bandeja depende da extensão [AppIndicator](https://extensions.gnome.org/extension/615/appindicator-support/), que já vem no Ubuntu.
 
 ## Usar em outros programas
 
@@ -79,6 +81,7 @@ cargo run --release
 | `src/virtual_mic.rs`, `src/live.rs` | microfone virtual e retorno ao vivo |
 | `src/recorder.rs`, `src/playback.rs`, `src/preview.rs` | gravar, ouvir e comparar |
 | `src/main.rs`, `src/tray.rs`, `src/brand.rs` | janela, bandeja e abertura |
+| `src/desktop.rs`, `src/instance.rs` | menu do Linux e uma janela por vez |
 
 ## Licença
 

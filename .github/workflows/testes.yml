@@ -40,6 +40,7 @@ jobs:
           if ($p.HasExited) { throw "O programa fechou sozinho, código $($p.ExitCode)" }
           $p.Refresh()
           if ($p.MainWindowTitle -ne "inMic for BM800") { throw "Janela inesperada: '$($p.MainWindowTitle)'" }
+          & instalador\bandeja.ps1 $p "$d\inmic.exe"
           # Atualização: o instalador espera o programa fechar, troca e abre de novo.
           Remove-Item "$([Environment]::GetFolderPath('Desktop'))\inMic for BM800.lnk"
           $i = Start-Process (Get-Item dist\*-instalador-windows.exe) "/S /ATUALIZAR" -PassThru

@@ -6,6 +6,8 @@ use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Shape, Stroke, 
 
 use crate::{BACKGROUND, SOFT, TEXT};
 
+/// Nome interno da janela, igual ao do atalho no Linux.
+pub const ID: &str = "inmic";
 pub const APP: &str = "inMic for BM800";
 pub const COPYRIGHT: &str = "© 2026 InCube";
 
