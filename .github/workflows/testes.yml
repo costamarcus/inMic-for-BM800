@@ -32,8 +32,20 @@ jobs:
           Start-Process -Wait "$d\inmic.exe" --diagnostico
           Get-Content diagnostico.txt
           $p = Start-Process "$d\inmic.exe" -PassThru
+          Start-Sleep 2
+          & instalador\foto.ps1 dist\abertura.png
           Start-Sleep 8
-          if ($p.HasExited) { Write-Host "A janela fechou sozinha, código $($p.ExitCode)" } else { Write-Host "Janela aberta"; Stop-Process $p; Start-Sleep 1 }
+          & instalador\foto.ps1 dist\janela.png
+          if ($p.HasExited) { throw "O programa fechou sozinho, código $($p.ExitCode)" }
+          $p.Refresh()
+          if ($p.MainWindowTitle -ne "inMic for BM800") { throw "Janela inesperada: '$($p.MainWindowTitle)'" }
+          Stop-Process $p
+          Start-Sleep 1
           Start-Process -Wait "$d\desinstalar.exe" /S
           Start-Sleep 5
           if (Test-Path "$d\inmic.exe") { throw "Sobrou arquivo depois de desinstalar" }
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows' && !cancelled()
+        with:
+          name: windows
+          path: dist/

@@ -63,10 +63,29 @@ fn main() -> eframe::Result {
         event_loop_builder: Some(Box::new(prefer_x11)),
         ..Default::default()
     };
-    eframe::run_native(brand::APP, options, Box::new(|cc| {
+    let result = eframe::run_native(brand::APP, options, Box::new(|cc| {
         theme(&cc.egui_ctx);
         Ok(Box::new(App::new(&cc.egui_ctx)))
-    }))
+    }));
+    #[cfg(windows)]
+    if let Err(e) = &result {
+        show_error(&format!("Não foi possível abrir a janela: {e}"));
+    }
+    result
+}
+
+/// No Windows não há terminal: sem este aviso, o programa sumiria sem explicação.
+#[cfg(windows)]
+fn show_error(text: &str) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(owner: *mut std::ffi::c_void, text: *const u16, title: *const u16, kind: u32) -> i32;
+    }
+    const ICON_ERROR: u32 = 0x10;
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (text, title) = (wide(text), wide("inMic: erro"));
+    // SAFETY: os dois textos terminam em zero e continuam vivos durante a chamada.
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), ICON_ERROR) };
 }
 
 /// No Wayland um programa não pode restaurar a própria janela minimizada, o que
