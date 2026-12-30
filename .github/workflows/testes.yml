@@ -75,4 +75,10 @@ jobs:
           cp baixados/Linux/*-linux.tar.gz baixados/Linux/LICENCAS-DE-TERCEIROS.txt baixados/Windows/*-instalador-windows.exe publicar/
           cd publicar
           sha256sum *.exe *.tar.gz | tee SHA256SUMS.txt
-          gh release create "$TAG" * --repo "$GITHUB_REPOSITORY" --verify-tag --title "inMic for BM800 $TAG" --notes-file "../docs/notas/$TAG.md"
+          # A release pode já existir, se a tag foi criada junto com ela.
+          export GH_REPO="$GITHUB_REPOSITORY"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" * --clobber
+          else
+            gh release create "$TAG" * --verify-tag --title "inMic for BM800 $TAG" --notes-file "../docs/notas/$TAG.md"
+          fi
