@@ -11,6 +11,7 @@ use cpal::{Host, Stream};
 use crate::{
     audio::Capture,
     dsp::{Shared, db_to_linear},
+    effects::Effect,
     playback::{Resampler, Source, play},
     voice::{Settings, Voice},
 };
@@ -108,7 +109,11 @@ impl Source for Player {
         self.gain = db_to_linear(self.shared.gain_db.get());
         // Os mesmos ajustes da janela, mas quem liga e desliga é o teste.
         self.settings.copy_from(&self.shared.voice);
-        self.settings.on.store(self.after.load(Relaxed), Relaxed);
+        let after = self.after.load(Relaxed);
+        self.settings.on.store(after, Relaxed);
+        if !after {
+            self.settings.effect.store(Effect::None as u8, Relaxed);
+        }
         self.voice.update(&self.settings);
     }
 

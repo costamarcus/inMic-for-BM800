@@ -1,11 +1,79 @@
-# Microfone
+<p align="center"><img src="assets/incube.svg" width="96" alt="Logo da InCube: um cubo dentro do outro"></p>
+<h1 align="center">inMic for BM800</h1>
+<p align="center">Grave, melhore a voz e use efeitos em qualquer programa. Para Linux e Windows.</p>
 
-Aplicativo para Linux e Windows: mostra o nível do microfone, ajusta ganho e mudo, melhora a voz e grava em WAV.
+![Tela principal, com os ajustes e efeitos abertos ao lado](docs/tela.png)
 
-- Código: `src/dsp.rs` (ganho, mudo, medidor), `src/voice.rs` (melhoria da voz), `src/preview.rs` (teste de antes e depois), `src/tray.rs` (bandeja), `src/recorder.rs` (WAV), `src/audio.rs` (captura), `src/main.rs` (janela).
-- Testes: `cargo test`
-- Linux: `cargo build --release` (precisa de `libasound2-dev`)
-- Windows, a partir do Linux: `cargo build --release --target x86_64-pc-windows-gnu` (precisa de `gcc-mingw-w64-x86-64`)
-- `microfone --diagnostico` lista os microfones, os formatos e, no Linux, se há ganho no aparelho.
+<p align="center"><img src="docs/abertura.png" width="240" alt="Animação da primeira abertura, com a logo e o nome do aplicativo"></p>
 
-O ganho e o mudo valem para o que este programa grava. Ainda não afetam outros programas (etapa 3 do plano).
+## O que ele faz
+
+- **Grava** em WAV, com nível do som, ganho e mudo.
+- **Melhora a voz:** reduz ruído, nivela o volume, corta ronco e ajusta graves, médios e agudos.
+- **Aplica efeitos:** voz grave, voz aguda, robô, eco e rádio, com intensidade ajustável.
+- **Funciona em outros programas**, como Discord, OBS e Meet, por meio de um microfone virtual.
+- **Deixa ouvir na hora:** retorno ao vivo no fone e comparação de antes e depois.
+- **Fica na bandeja do sistema**, com atalhos para gravar e silenciar.
+
+Foi feito para o BM800 ligado por USB, mas aceita qualquer microfone que o sistema reconheça.
+
+## Instalar
+
+Baixe a versão mais recente na página de [Releases](../../releases).
+
+### Windows
+
+1. Abra `inMic-for-BM800-0.0.1-instalador-windows.exe` e siga os passos.
+2. O Windows pode mostrar um aviso, porque o instalador não tem assinatura digital. Clique em **Mais informações** e em **Executar assim mesmo**.
+3. Para usar a voz em outros programas, instale também o [VB-CABLE](https://vb-audio.com/Cable/).
+
+O VB-CABLE é um produto da VB-Audio, distribuído como donationware: é gratuito e aceita doações. Ele não vem junto com o inMic.
+
+### Linux
+
+```sh
+tar xzf inMic-for-BM800-0.0.1-linux.tar.gz
+cd inMic-for-BM800-0.0.1-linux
+./inmic
+```
+
+Precisa de Ubuntu 22.04 ou equivalente mais novo, com PipeWire ou PulseAudio. O microfone virtual usa o comando `pactl`, do pacote `pulseaudio-utils`.
+
+## Usar em outros programas
+
+1. Ligue **Usar em outros programas**.
+2. No outro programa, escolha o microfone **Microfone tratado** (Linux) ou **CABLE Output** (Windows).
+
+No Linux, ele também vira o microfone padrão do sistema enquanto estiver ligado. Ao desligar ou fechar o inMic, o padrão anterior volta.
+
+## Limites da versão 0.0.1
+
+- Foi testada no Linux com um microfone simulado e, em parte, com um BM800 real. A versão de Windows ainda não foi testada em uso.
+- Os ajustes voltam ao padrão quando o programa fecha.
+- A voz chega aos outros programas com um atraso de cerca de 0,1 segundo.
+
+## Compilar
+
+Com [Rust](https://rustup.rs), no Linux:
+
+```sh
+sudo apt install libasound2-dev
+cargo test
+cargo run --release
+```
+
+`instalador/gerar.sh` monta os arquivos da release para os dois sistemas. Ele também precisa de `gcc-mingw-w64-x86-64`, `nsis` e do alvo `x86_64-pc-windows-gnu`.
+
+| Arquivo | Função |
+| --- | --- |
+| `src/audio.rs`, `src/dsp.rs` | captura, ganho, mudo e medidor |
+| `src/voice.rs`, `src/effects.rs` | melhoria da voz e efeitos |
+| `src/virtual_mic.rs`, `src/live.rs` | microfone virtual e retorno ao vivo |
+| `src/recorder.rs`, `src/playback.rs`, `src/preview.rs` | gravar, ouvir e comparar |
+| `src/main.rs`, `src/tray.rs`, `src/brand.rs` | janela, bandeja e abertura |
+
+## Licença
+
+[MIT](LICENSE). © 2026 InCube.
+
+A redução de ruído usa a rede [RNNoise](https://github.com/xiph/rnnoise), pela biblioteca [nnnoiseless](https://github.com/jneem/nnnoiseless). As licenças de todas as bibliotecas acompanham o programa em `LICENCAS-DE-TERCEIROS.txt`.

@@ -75,9 +75,9 @@ impl Tray {
 
         let state = State { recording: false, muted: false, ready: false };
         let icon = TrayIconBuilder::new()
-            .with_id("microfone")
-            .with_title("Microfone")
-            .with_tooltip("Microfone")
+            .with_id("inmic")
+            .with_title("inMic")
+            .with_tooltip("inMic")
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
             .with_icon(tray_icon(state)?)
@@ -99,10 +99,10 @@ impl Tray {
         self.record.set_enabled(state.ready);
         self.mute.set_text(if state.muted { "Ativar microfone" } else { "Silenciar" });
         let tip = match (state.recording, state.muted) {
-            (true, true) => "Microfone: gravando, mudo",
-            (true, false) => "Microfone: gravando",
-            (false, true) => "Microfone: mudo",
-            (false, false) => "Microfone",
+            (true, true) => "inMic: gravando, mudo",
+            (true, false) => "inMic: gravando",
+            (false, true) => "inMic: mudo",
+            (false, false) => "inMic",
         };
         let _ = self.icon.set_tooltip(Some(tip));
         if let Ok(icon) = tray_icon(state) {

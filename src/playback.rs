@@ -28,23 +28,31 @@ pub fn play<S: Source>(
     make: impl FnOnce(u32) -> S,
     failed: Arc<AtomicBool>,
 ) -> Result<Stream, String> {
-    let fail = |e: cpal::Error| format!("Não foi possível tocar o som: {e}");
     let device = host.default_output_device().ok_or("Nenhuma saída de som encontrada.")?;
+    play_on(&device, make, failed)
+}
+
+pub fn play_on<S: Source>(
+    device: &cpal::Device,
+    make: impl FnOnce(u32) -> S,
+    failed: Arc<AtomicBool>,
+) -> Result<Stream, String> {
+    let fail = |e: cpal::Error| format!("Não foi possível tocar o som: {e}");
     let supported = device.default_output_config().map_err(fail)?;
     let format = supported.sample_format();
     let mut config: StreamConfig = supported.into();
     // O mutex nunca é disputado: só permite tentar abrir a saída duas vezes.
     let source = Arc::new(Mutex::new(make(config.sample_rate)));
     let attempt = |config| match format {
-        SampleFormat::F32 => build::<f32, S>(&device, config, &source, &failed),
-        SampleFormat::I16 => build::<i16, S>(&device, config, &source, &failed),
-        SampleFormat::I24 => build::<cpal::I24, S>(&device, config, &source, &failed),
-        SampleFormat::I32 => build::<i32, S>(&device, config, &source, &failed),
+        SampleFormat::F32 => build::<f32, S>(device, config, &source, &failed),
+        SampleFormat::I16 => build::<i16, S>(device, config, &source, &failed),
+        SampleFormat::I24 => build::<cpal::I24, S>(device, config, &source, &failed),
+        SampleFormat::I32 => build::<i32, S>(device, config, &source, &failed),
         _ => Err(cpal::ErrorKind::UnsupportedConfig.into()),
     };
     // Sem um bloco curto, o PulseAudio guarda uns 2 s de som: os ajustes
     // demorariam a ser ouvidos e o fim da gravação seria cortado.
-    config.buffer_size = BufferSize::Fixed(config.sample_rate / 50);
+    config.buffer_size = BufferSize::Fixed(config.sample_rate / 100);
     let stream = attempt(config).or_else(|_| {
         config.buffer_size = BufferSize::Default;
         attempt(config)
@@ -87,7 +95,8 @@ where
 
 /// Converte da taxa da gravação para a da saída por interpolação linear.
 pub struct Resampler {
-    step: f32,
+    /// Amostras de entrada por amostra de saída.
+    pub step: f32,
     fraction: f32,
     pair: [f32; 2],
 }

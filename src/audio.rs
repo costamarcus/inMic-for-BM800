@@ -1,7 +1,7 @@
 //! Lista de microfones e captura.
 
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     mpsc::{Receiver, channel},
 };
 
@@ -13,7 +13,9 @@ use cpal::{
 
 use crate::{
     dsp::{Processor, Shared},
+    live::Live,
     recorder::{Feed, Recorder},
+    virtual_mic::is_ours,
 };
 
 pub const DISCONNECTED: &str = "O microfone foi desconectado. Reconecte e atualize a lista.";
@@ -45,6 +47,9 @@ pub fn list(host: &Host) -> Result<Vec<Mic>, String> {
                 return None;
             }
             let name = device.description().ok()?.name().to_owned();
+            if is_ours(&id, &name) {
+                return None;
+            }
             Some(Mic { id, name, device })
         })
         .collect())
@@ -60,6 +65,10 @@ pub struct Capture {
     pub sample_rate: u32,
     /// Som original, para o teste de antes e depois.
     pub raw: rtrb::Consumer<f32>,
+    /// Som tratado, para o microfone virtual.
+    pub live: Live,
+    /// O mesmo som, para o retorno ao vivo.
+    pub monitor: Live,
     errors: Receiver<String>,
 }
 
@@ -69,7 +78,7 @@ impl Capture {
         let format = supported.sample_format();
         let sample_rate = supported.sample_rate();
         let mut config: StreamConfig = supported.into();
-        config.buffer_size = BufferSize::Fixed(sample_rate / 50); // 20 ms
+        config.buffer_size = BufferSize::Fixed(sample_rate / 100); // 10 ms
         let attempt = |config| match format {
             SampleFormat::F32 => build::<f32>(mic, config, shared),
             SampleFormat::I16 => build::<i16>(mic, config, shared),
@@ -78,7 +87,7 @@ impl Capture {
             SampleFormat::U8 => build::<u8>(mic, config, shared),
             other => Err(format!("Formato de áudio não suportado: {other}")),
         };
-        // Nem todo aparelho aceita 20 ms; nesse caso vale o padrão do sistema.
+        // Nem todo aparelho aceita 10 ms; nesse caso vale o padrão do sistema.
         attempt(config).or_else(|_| {
             config.buffer_size = BufferSize::Default;
             attempt(config)
@@ -113,6 +122,8 @@ where
     let (recorder, mut feed): (Recorder, Feed) = Recorder::new(config.sample_rate);
     let (tx, errors) = channel();
     let (mut raw_tx, raw) = rtrb::RingBuffer::new(config.sample_rate as usize);
+    let (mut live_tx, live) = rtrb::RingBuffer::new(config.sample_rate as usize);
+    let (mut monitor_tx, monitor) = rtrb::RingBuffer::new(config.sample_rate as usize);
     let shared = shared.clone();
     let mut processor = Processor::new(config.sample_rate, &shared);
     let channels = config.channels as usize;
@@ -124,6 +135,8 @@ where
                 let input = data.iter().map(|&s| f32::from_sample(s));
                 processor.process(input, channels, &shared, |original, v| {
                     let _ = raw_tx.push(original); // cheio quando ninguém está testando
+                    let _ = live_tx.push(v);
+                    let _ = monitor_tx.push(v);
                     feed.push(v);
                 });
             },
@@ -138,7 +151,9 @@ where
         )
         .map_err(explain)?;
     stream.play().map_err(explain)?;
-    Ok(Capture { stream, recorder, sample_rate: config.sample_rate, raw, errors })
+    let (live, monitor) = (Arc::new(Mutex::new(live)), Arc::new(Mutex::new(monitor)));
+    let sample_rate = config.sample_rate;
+    Ok(Capture { stream, recorder, sample_rate, raw, live, monitor, errors })
 }
 
 pub fn explain(e: cpal::Error) -> String {

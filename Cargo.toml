@@ -1,7 +1,11 @@
 [package]
-name = "microfone"
-version = "0.1.0"
+name = "inmic"
+version = "0.0.1"
 edition = "2024"
+description = "Ganho, melhoria da voz, efeitos e microfone virtual para o BM800"
+authors = ["InCube"]
+license = "MIT"
+publish = false
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -20,3 +24,6 @@ winit = { version = "0.30", default-features = false }
 [profile.release]
 lto = "thin"
 strip = true
+
+[build-dependencies]
+winresource = "0.1"

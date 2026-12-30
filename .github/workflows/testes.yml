@@ -1,0 +1,39 @@
+name: Testes
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  testes:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - run: cargo test --release --locked
+      - if: runner.os == 'Windows'
+        run: |
+          choco install nsis -y --no-progress
+          cargo build --release --locked
+          New-Item -ItemType Directory -Force dist | Out-Null
+          python instalador/terceiros.py dist/LICENCAS-DE-TERCEIROS.txt
+          & "C:\Program Files (x86)\NSIS\makensis.exe" /DVERSAO=0.0.1 "/DEXE=..\target\release\inmic.exe" instalador\inmic.nsi
+      - name: Instalar, abrir e desinstalar
+        if: runner.os == 'Windows'
+        run: |
+          Start-Process -Wait (Get-Item dist\*-instalador-windows.exe) /S
+          $d = "$env:LOCALAPPDATA\Programs\inMic"
+          Start-Process -Wait "$d\inmic.exe" --diagnostico
+          Get-Content diagnostico.txt
+          $p = Start-Process "$d\inmic.exe" -PassThru
+          Start-Sleep 8
+          if ($p.HasExited) { Write-Host "A janela fechou sozinha, código $($p.ExitCode)" } else { Write-Host "Janela aberta"; Stop-Process $p; Start-Sleep 1 }
+          Start-Process -Wait "$d\desinstalar.exe" /S
+          Start-Sleep 5
+          if (Test-Path "$d\inmic.exe") { throw "Sobrou arquivo depois de desinstalar" }

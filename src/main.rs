@@ -1,11 +1,15 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod audio;
+mod brand;
 mod dsp;
+mod effects;
+mod live;
 mod playback;
 mod preview;
 mod recorder;
 mod tray;
+mod virtual_mic;
 mod voice;
 
 use std::{
@@ -15,14 +19,19 @@ use std::{
 };
 
 use audio::{Capture, Mic};
+use brand::Intro;
 use dsp::{GAIN_MAX_DB, GAIN_MIN_DB, Shared, linear_to_db};
+use effects::Effect;
 use eframe::egui::{self, Color32, RichText};
+use live::Monitor;
 use playback::Playback;
 use preview::Preview;
 use recorder::Event;
 use tray::{Action, Tray};
+use virtual_mic::VirtualMic;
 
 const BACKGROUND: Color32 = Color32::from_rgb(17, 16, 31);
+const PANEL: Color32 = Color32::from_rgb(23, 22, 42);
 const SURFACE: Color32 = Color32::from_rgb(35, 33, 60);
 const SURFACE_HOVER: Color32 = Color32::from_rgb(48, 45, 82);
 const PURPLE: Color32 = Color32::from_rgb(139, 82, 246);
@@ -32,6 +41,8 @@ const TEXT: Color32 = Color32::from_rgb(233, 231, 250);
 const SOFT: Color32 = Color32::from_rgb(168, 163, 204);
 const FAINT: Color32 = Color32::from_rgb(112, 107, 150);
 const ALERT: Color32 = Color32::from_rgb(255, 122, 162);
+const MAIN_WIDTH: f32 = 360.0;
+const PANEL_WIDTH: f32 = 360.0;
 const METER_FLOOR_DB: f32 = -60.0;
 
 fn main() -> eframe::Result {
@@ -45,14 +56,14 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([360.0, 540.0])
+            .with_inner_size([MAIN_WIDTH, 610.0])
             .with_icon(tray::window_icon())
-            .with_min_inner_size([340.0, 540.0]),
+            .with_min_inner_size([340.0, 610.0]),
         #[cfg(target_os = "linux")]
         event_loop_builder: Some(Box::new(prefer_x11)),
         ..Default::default()
     };
-    eframe::run_native("Microfone", options, Box::new(|cc| {
+    eframe::run_native(brand::APP, options, Box::new(|cc| {
         theme(&cc.egui_ctx);
         Ok(Box::new(App::new(&cc.egui_ctx)))
     }))
@@ -82,9 +93,12 @@ struct App {
     level_db: f32,
     clip_until: Option<Instant>,
     last_check: Instant,
-    tuning: bool, // tela de ajustes da voz
+    tuning: bool, // painel de ajustes e efeitos, à direita
+    monitor: Option<Monitor>,
     preview: Option<Preview>,
     playback: Option<Playback>,
+    virtual_mic: Option<VirtualMic>,
+    intro: Option<Intro>,
 }
 
 impl App {
@@ -109,9 +123,13 @@ impl App {
             clip_until: None,
             last_check: Instant::now(),
             tuning: false,
+            monitor: None,
             preview: None,
             playback: None,
+            virtual_mic: None,
+            intro: Intro::first_time(),
         };
+        virtual_mic::remove_leftovers();
         app.refresh();
         app
     }
@@ -146,16 +164,42 @@ impl App {
         self.close_capture();
         if let Some(mic) = self.mics.iter().find(|m| m.id == id) {
             match Capture::open(mic, &self.shared) {
-                Ok(c) => self.capture = Some(c),
+                Ok(c) => {
+                    self.capture = Some(c);
+                    virtual_mic::pin_capture(&id);
+                }
                 Err(e) => self.message = Some((e, true)),
             }
         }
         self.selected = Some(id);
+        if let (Some(v), Some(c)) = (&mut self.virtual_mic, &self.capture)
+            && let Err(e) = v.attach(&self.host, c)
+        {
+            self.virtual_mic = None;
+            self.message = Some((e, true));
+        }
+    }
+
+    fn set_virtual_mic(&mut self, on: bool) {
+        self.message = None;
+        self.virtual_mic = None;
+        if on {
+            match VirtualMic::start(&self.host, self.capture.as_ref()) {
+                Ok(v) => {
+                    self.virtual_mic = Some(v);
+                    if let Some(id) = &self.selected {
+                        virtual_mic::pin_capture(id);
+                    }
+                }
+                Err(e) => self.message = Some((e, true)),
+            }
+        }
     }
 
     /// Fecha a captura. Uma gravação em andamento é salva antes.
     fn close_capture(&mut self) {
         self.preview = None;
+        self.monitor = None;
         if let Some(Capture { recorder, stream, .. }) = self.capture.take() {
             drop(stream);
             for e in recorder.finish() {
@@ -203,6 +247,14 @@ impl App {
             if p.failed() || p.finished() {
                 self.playback = None;
             }
+        }
+        if self.virtual_mic.as_ref().is_some_and(VirtualMic::failed) {
+            self.virtual_mic = None;
+            self.message = Some(("O microfone virtual parou. Ligue de novo.".into(), true));
+        }
+        if self.monitor.as_ref().is_some_and(Monitor::failed) {
+            self.monitor = None;
+            self.message = Some(("A saída de som parou de funcionar.".into(), true));
         }
         let Some(c) = &mut self.capture else { return };
         if let Some(p) = &mut self.preview
@@ -362,27 +414,91 @@ impl App {
                 on.store(value, Relaxed);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Ajustes da voz").clicked() {
-                    self.tuning = true;
+                let mut button = egui::Button::new("Ajustes e efeitos");
+                if self.tuning {
+                    button = button.fill(BLUE_DEEP);
+                }
+                if ui.add(button).clicked() {
+                    self.toggle_tuning(ui.ctx());
                 }
             });
         });
     }
 
-    fn tuning_page(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Ajustes da voz").size(20.0).color(TEXT));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Voltar").clicked() {
-                    self.tuning = false;
-                    self.preview = None;
+    /// Abre ou fecha o painel, alargando a janela para a direita.
+    fn toggle_tuning(&mut self, ctx: &egui::Context) {
+        self.tuning = !self.tuning;
+        let mut size = ctx.content_rect().size();
+        if self.tuning {
+            size.x += PANEL_WIDTH;
+        } else {
+            size.x = (size.x - PANEL_WIDTH).max(MAIN_WIDTH);
+            self.preview = None;
+            self.monitor = None;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+    }
+
+    fn effect_buttons(&mut self, ui: &mut egui::Ui) {
+        let setting = &self.shared.voice.effect;
+        let current = Effect::from_u8(setting.load(Relaxed));
+        for row in Effect::ALL.chunks(3) {
+            ui.columns(3, |cols| {
+                for (ui, &effect) in cols.iter_mut().zip(row) {
+                    let size = egui::vec2(ui.available_width(), 34.0);
+                    let fill = if effect == current { PURPLE } else { SURFACE };
+                    let button = egui::Button::new(effect.name()).fill(fill).min_size(size);
+                    if ui.vertical_centered(|ui| ui.add(button)).inner.clicked() {
+                        setting.store(effect as u8, Relaxed);
+                    }
                 }
             });
+        }
+    }
+
+    fn monitor_row(&mut self, ui: &mut egui::Ui) {
+        let mut on = self.monitor.is_some();
+        ui.add_enabled_ui(self.capture.is_some(), |ui| {
+            if switch(ui, &mut on, "Ouvir minha voz ao vivo").changed() {
+                self.set_monitor(on);
+            }
         });
-        ui.add_space(16.0);
+        ui.label("Use fones: com caixas de som, dá microfonia.");
+    }
+
+    fn set_monitor(&mut self, on: bool) {
+        self.monitor = None;
+        if let (true, Some(c)) = (on, &self.capture) {
+            self.message = None;
+            self.preview = None;
+            self.playback = None;
+            match Monitor::start(&self.host, c) {
+                Ok(m) => self.monitor = Some(m),
+                Err(e) => self.message = Some((e, true)),
+            }
+        }
+    }
+
+    fn virtual_row(&mut self, ui: &mut egui::Ui) {
+        let mut on = self.virtual_mic.is_some();
+        if switch(ui, &mut on, "Usar em outros programas").changed() {
+            self.set_virtual_mic(on);
+        }
+    }
+
+    fn tuning_panel(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Efeitos").color(TEXT));
+        self.effect_buttons(ui);
+        let has_effect = self.shared.voice.effect.load(Relaxed) != Effect::None as u8;
+        let percent = |x: f32| format!("{:.0}%", x * 100.0);
+        ui.add_enabled_ui(has_effect, |ui| {
+            let amount = &self.shared.voice.effect_amount;
+            tune(ui, "Intensidade", amount, 0.0..=1.0, 0.01, percent);
+        });
+        ui.add_space(8.0);
+        ui.label(RichText::new("Ajustes da voz").color(TEXT));
         let v = &self.shared.voice;
         let rate = self.capture.as_ref().map_or(48_000, |c| c.sample_rate);
-        let percent = |x: f32| format!("{:.0}%", x * 100.0);
         let db = |x: f32| if x == 0.0 { "0 dB".into() } else { format!("{x:+.0} dB") };
         let eq = -voice::EQ_RANGE_DB..=voice::EQ_RANGE_DB;
         ui.add_enabled_ui(voice::denoise_supported(rate), |ui| {
@@ -398,12 +514,10 @@ impl App {
         if switch(ui, &mut cut, "Cortar ronco e batidas na mesa").changed() {
             v.low_cut.store(cut, Relaxed);
         }
-        ui.add_space(20.0);
-        self.preview_controls(ui);
+        ui.add_space(12.0);
+        self.monitor_row(ui);
         ui.add_space(8.0);
-        if let Some((text, true)) = &self.message {
-            ui.colored_label(ALERT, text);
-        }
+        self.preview_controls(ui);
     }
 
     fn preview_controls(&mut self, ui: &mut egui::Ui) {
@@ -418,11 +532,12 @@ impl App {
             None => {
                 let ready = self.capture.is_some();
                 let mut start = false;
-                ui.add_enabled_ui(ready, |ui| start = wide(ui, "Testar minha voz", PURPLE));
-                ui.label("Grava 5 segundos e repete para você comparar.");
+                ui.add_enabled_ui(ready, |ui| start = wide(ui, "Comparar antes e depois", SURFACE));
+                ui.label("Grava 5 segundos e repete, sem salvar.");
                 if start && let Some(c) = &mut self.capture {
                     self.message = None;
                     self.playback = None;
+                    self.monitor = None;
                     self.preview = Some(Preview::start(c));
                 }
             }
@@ -490,6 +605,7 @@ impl App {
             return;
         }
         let Some(path) = &self.last_saved else { return };
+        self.monitor = None;
         match Playback::start(&self.host, path) {
             Ok(p) => {
                 self.playback = Some(p);
@@ -632,14 +748,25 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        if let Some(intro) = &mut self.intro {
+            if intro.show(ui) {
+                return;
+            }
+            self.intro = None;
+        }
         let muted = self.shared.muted.load(Relaxed);
         let clipping = self.clip_until.is_some_and(|t| t > Instant::now());
         let frame = egui::Frame::new().fill(BACKGROUND).inner_margin(24.0);
+        // Enquanto a janela ainda não alargou, o painel espera.
+        if self.tuning && ui.available_width() > MAIN_WIDTH + PANEL_WIDTH - 60.0 {
+            egui::Panel::right("ajustes")
+                .exact_size(PANEL_WIDTH)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(PANEL).inner_margin(24.0))
+                .show(ui, |ui| self.tuning_panel(ui));
+        }
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-            if self.tuning {
-                self.tuning_page(ui);
-                return;
-            }
             self.mic_menu(ui);
             ui.add_space(20.0);
             ui.vertical_centered(|ui| {
@@ -653,28 +780,49 @@ impl eframe::App for App {
                 let active = self.recording || self.playback.is_some();
                 let color = if active { TEXT } else { FAINT };
                 ui.label(RichText::new(time).size(28.0).color(color));
+                let hint = format!("Nos outros programas, escolha o microfone \"{}\"", virtual_mic::NAME);
                 // Uma linha só para avisos; os que pedem ação vêm primeiro.
                 let (text, color) = match &self.message {
                     Some((text, true)) => (text.as_str(), ALERT),
+                    _ if muted && self.virtual_mic.is_some() => {
+                        ("Mudo: nada é gravado nem enviado", SOFT)
+                    }
                     _ if muted => ("Mudo: a gravação fica em silêncio", SOFT),
                     _ if clipping => ("Som estourando. Baixe o ganho.", ALERT),
                     Some((text, false)) => (text.as_str(), SOFT),
+                    None if self.virtual_mic.is_some() && !self.recording => (hint.as_str(), SOFT),
                     None => ("", SOFT),
                 };
                 ui.allocate_ui(egui::vec2(ui.available_width(), 54.0), |ui| {
                     ui.set_min_height(54.0);
                     ui.label(RichText::new(text).color(color));
+                    if text == virtual_mic::NEEDS_CABLE {
+                        ui.hyperlink_to("Baixar o VB-CABLE", virtual_mic::CABLE_URL);
+                    }
                 });
             });
             self.gain(ui);
             ui.add_space(6.0);
             self.voice_row(ui);
+            self.virtual_row(ui);
             ui.add_space(8.0);
             self.actions(ui, muted);
+            ui.add_space(4.0);
+            let (rect, _) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), 20.0),
+                egui::Sense::hover(),
+            );
+            let font = egui::FontId::proportional(12.0);
+            let text = ui.painter().layout_no_wrap(brand::COPYRIGHT.to_owned(), font, FAINT);
+            let left = rect.center().x - (text.size().x + 22.0) / 2.0;
+            brand::logo(ui.painter(), egui::pos2(left + 8.0, rect.center().y), 18.0);
+            let at = egui::pos2(left + 22.0, rect.center().y - text.size().y / 2.0);
+            ui.painter().galley(at, text, FAINT);
         });
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.virtual_mic = None; // devolve o microfone padrão do sistema
         self.close_capture();
     }
 }

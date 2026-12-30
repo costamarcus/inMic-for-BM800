@@ -1,11 +1,14 @@
 //! Melhoria da voz: corte de graves, redução de ruído, equalizador,
-//! compressor e limitador, nessa ordem.
+//! compressor, limitador e efeito, nessa ordem.
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
 use nnnoiseless::DenoiseState;
 
-use crate::dsp::{AtomicF32, db_to_linear, linear_to_db};
+use crate::{
+    dsp::{AtomicF32, db_to_linear, linear_to_db},
+    effects::{Effect, Effects},
+};
 
 pub const EQ_RANGE_DB: f32 = 12.0;
 const FRAME: usize = DenoiseState::FRAME_SIZE;
@@ -22,6 +25,9 @@ pub struct Settings {
     pub low_db: AtomicF32,
     pub mid_db: AtomicF32,
     pub high_db: AtomicF32,
+    /// Um `Effect`. Vale mesmo com a melhoria desligada.
+    pub effect: AtomicU8,
+    pub effect_amount: AtomicF32, // 0 a 1
 }
 
 impl Default for Settings {
@@ -34,6 +40,8 @@ impl Default for Settings {
             low_db: AtomicF32::new(0.0),
             mid_db: AtomicF32::new(0.0),
             high_db: AtomicF32::new(0.0),
+            effect: AtomicU8::new(Effect::None as u8),
+            effect_amount: AtomicF32::new(0.5),
         }
     }
 }
@@ -47,18 +55,21 @@ impl Settings {
         self.low_db.set(other.low_db.get());
         self.mid_db.set(other.mid_db.get());
         self.high_db.set(other.high_db.get());
+        self.effect.store(other.effect.load(Relaxed), Relaxed);
+        self.effect_amount.set(other.effect_amount.get());
     }
 }
 
 #[derive(Clone, Copy)]
-struct Biquad {
+pub struct Biquad {
     b: [f32; 3],
     a: [f32; 2],
     z: [f32; 2],
 }
 
-enum Shape {
+pub enum Shape {
     HighPass { q: f32 },
+    LowPass { q: f32 },
     LowShelf,
     Peak { q: f32 },
     HighShelf,
@@ -66,7 +77,7 @@ enum Shape {
 
 impl Biquad {
     /// Fórmulas do "Audio EQ Cookbook", de Robert Bristow-Johnson.
-    fn new(shape: Shape, freq: f32, db: f32, rate: f32) -> Self {
+    pub fn new(shape: Shape, freq: f32, db: f32, rate: f32) -> Self {
         let w = 2.0 * std::f32::consts::PI * freq / rate;
         let (sin, cos) = w.sin_cos();
         let a = 10f32.powf(db / 40.0);
@@ -76,6 +87,11 @@ impl Biquad {
                 let al = sin / (2.0 * q);
                 let k = (1.0 + cos) / 2.0;
                 ([k, -2.0 * k, k], [1.0 + al, -2.0 * cos, 1.0 - al])
+            }
+            Shape::LowPass { q } => {
+                let al = sin / (2.0 * q);
+                let k = (1.0 - cos) / 2.0;
+                ([k, 2.0 * k, k], [1.0 + al, -2.0 * cos, 1.0 - al])
             }
             Shape::Peak { q } => {
                 let al = sin / (2.0 * q);
@@ -117,7 +133,7 @@ impl Biquad {
         (self.b, self.a) = (new.b, new.a);
     }
 
-    fn run(&mut self, x: f32) -> f32 {
+    pub fn run(&mut self, x: f32) -> f32 {
         let y = self.b[0] * x + self.z[0];
         self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
         self.z[1] = self.b[2] * x - self.a[1] * y;
@@ -126,6 +142,7 @@ impl Biquad {
 }
 
 pub struct Voice {
+    effects: Effects,
     rate: f32,
     denoiser: Option<Box<DenoiseState<'static>>>,
     low_cut: [Biquad; 2],
@@ -168,6 +185,7 @@ impl Voice {
         // Dois filtros em série formam um corte de 24 dB por oitava.
         let cut = |q| Biquad::new(Shape::HighPass { q }, 80.0, 0.0, rate);
         let mut v = Self {
+            effects: Effects::new(rate),
             rate,
             denoiser: denoise_supported(sample_rate).then(DenoiseState::new),
             low_cut: [cut(0.541), cut(1.307)],
@@ -212,6 +230,8 @@ impl Voice {
 
     /// Lê os ajustes. Chamada uma vez por bloco do sistema de áudio.
     pub fn update(&mut self, s: &Settings) {
+        let effect = Effect::from_u8(s.effect.load(Relaxed));
+        self.effects.update(effect, s.effect_amount.get());
         self.on = s.on.load(Relaxed);
         self.cut = s.low_cut.load(Relaxed);
         self.noise = s.noise.get();
@@ -230,6 +250,11 @@ impl Voice {
     }
 
     pub fn run(&mut self, x: f32) -> f32 {
+        let enhanced = self.enhance(x);
+        self.effects.run(enhanced)
+    }
+
+    fn enhance(&mut self, x: f32) -> f32 {
         let raw = std::mem::replace(&mut self.raw[self.raw_pos], x);
         self.raw_pos = (self.raw_pos + 1) % DELAY;
 
