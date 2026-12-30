@@ -1,8 +1,8 @@
 # Microfone
 
-Aplicativo para Linux e Windows: mostra o nível do microfone, ajusta ganho e mudo e grava em WAV.
+Aplicativo para Linux e Windows: mostra o nível do microfone, ajusta ganho e mudo, melhora a voz e grava em WAV.
 
-- Código: `src/dsp.rs` (ganho, mudo, medidor), `src/recorder.rs` (WAV), `src/audio.rs` (captura), `src/main.rs` (janela).
+- Código: `src/dsp.rs` (ganho, mudo, medidor), `src/voice.rs` (melhoria da voz), `src/preview.rs` (teste de antes e depois), `src/tray.rs` (bandeja), `src/recorder.rs` (WAV), `src/audio.rs` (captura), `src/main.rs` (janela).
 - Testes: `cargo test`
 - Linux: `cargo build --release` (precisa de `libasound2-dev`)
 - Windows, a partir do Linux: `cargo build --release --target x86_64-pc-windows-gnu` (precisa de `gcc-mingw-w64-x86-64`)

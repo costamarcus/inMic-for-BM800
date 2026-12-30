@@ -3,6 +3,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
+use crate::voice::{Settings, Voice};
+
 pub const GAIN_MIN_DB: f32 = -20.0;
 pub const GAIN_MAX_DB: f32 = 30.0;
 
@@ -42,6 +44,7 @@ impl AtomicF32 {
 pub struct Shared {
     pub gain_db: AtomicF32,
     pub muted: AtomicBool,
+    pub voice: Settings,
     peak: AtomicF32,
     clipped: AtomicBool,
 }
@@ -51,6 +54,7 @@ impl Default for Shared {
         Self {
             gain_db: AtomicF32::new(0.0),
             muted: AtomicBool::new(false),
+            voice: Settings::default(),
             peak: AtomicF32::default(),
             clipped: AtomicBool::new(false),
         }
@@ -58,7 +62,7 @@ impl Default for Shared {
 }
 
 impl Shared {
-    /// Maior pico desde a última leitura, depois do ganho e antes do mudo.
+    /// Maior pico desde a última leitura, já tratado e antes do mudo.
     pub fn take_peak(&self) -> f32 {
         self.peak.take()
     }
@@ -71,6 +75,7 @@ pub struct Processor {
     gain: f32,
     mute: f32,
     smoothing: f32,
+    voice: Voice,
 }
 
 impl Processor {
@@ -80,20 +85,24 @@ impl Processor {
             mute: if shared.muted.load(Relaxed) { 0.0 } else { 1.0 },
             // Transição de cerca de 5 ms, para mudar ganho e mudo sem estalos.
             smoothing: 1.0 - (-1.0 / (0.005 * sample_rate as f32)).exp(),
+            voice: Voice::new(sample_rate, &shared.voice),
         }
     }
 
-    /// Junta os canais em mono, aplica ganho e mudo e entrega cada amostra.
+    /// Junta os canais em mono e aplica ganho, melhoria da voz e mudo.
+    /// Entrega o som original e o resultado de cada amostra.
     pub fn process(
         &mut self,
         input: impl Iterator<Item = f32>,
         channels: usize,
         shared: &Shared,
-        mut out: impl FnMut(f32),
+        mut out: impl FnMut(f32, f32),
     ) {
         let gain_target = db_to_linear(shared.gain_db.get());
         let mute_target = if shared.muted.load(Relaxed) { 0.0 } else { 1.0 };
+        self.voice.update(&shared.voice);
         let mut peak = 0f32;
+        let mut clipped = false;
         let (mut sum, mut count) = (0f32, 0usize);
         for sample in input {
             sum += sample;
@@ -108,12 +117,15 @@ impl Processor {
             if mute_target == 0.0 && self.mute < 1e-4 {
                 self.mute = 0.0; // silêncio de verdade
             }
-            let v = mono * self.gain;
+            let v = self.voice.run(mono * self.gain);
             peak = peak.max(v.abs());
-            out(v.clamp(-1.0, 1.0) * self.mute);
+            // O limitador da melhoria segura o ganho alto, mas não recupera o
+            // que já chegou estourado do microfone.
+            clipped |= mono.abs() >= 0.999 || v.abs() >= 1.0;
+            out(mono, v.clamp(-1.0, 1.0) * self.mute);
         }
         shared.peak.raise_to(peak);
-        if peak >= 1.0 {
+        if clipped {
             shared.clipped.store(true, Relaxed);
         }
     }
@@ -123,26 +135,34 @@ impl Processor {
 mod tests {
     use super::*;
 
+    /// Sem a melhoria da voz, para testar só ganho e mudo.
+    fn plain() -> Shared {
+        let s = Shared::default();
+        s.voice.on.store(false, Relaxed);
+        s
+    }
+
     fn run(p: &mut Processor, s: &Shared, input: &[f32], ch: usize) -> Vec<f32> {
         let mut out = vec![];
-        p.process(input.iter().copied(), ch, s, |v| out.push(v));
+        p.process(input.iter().copied(), ch, s, |_, v| out.push(v));
         out
     }
 
     #[test]
     fn gain_reaches_requested_value() {
-        let s = Shared::default();
+        let s = plain();
         let mut p = Processor::new(48000, &s);
         s.gain_db.set(6.0206);
         let out = run(&mut p, &s, &[0.1; 48000], 1);
         assert!((out.last().unwrap() - 0.2).abs() < 1e-3);
-        // A mudança é gradual: nenhum salto grande entre amostras.
-        assert!(out.windows(2).all(|w| (w[1] - w[0]).abs() < 0.001));
+        // A mudança é gradual: nenhum salto entre amostras, passado
+        // o atraso inicial do tratamento.
+        assert!(out[1000..].windows(2).all(|w| (w[1] - w[0]).abs() < 0.001));
     }
 
     #[test]
     fn mute_is_silent_but_meter_still_works() {
-        let s = Shared::default();
+        let s = plain();
         let mut p = Processor::new(48000, &s);
         s.muted.store(true, Relaxed);
         let out = run(&mut p, &s, &[0.5; 48000], 1);
@@ -153,21 +173,21 @@ mod tests {
 
     #[test]
     fn clipping_is_limited_and_reported() {
-        let s = Shared::default();
+        let s = plain();
         s.gain_db.set(20.0);
         let mut p = Processor::new(48000, &s);
-        let out = run(&mut p, &s, &[0.5, -0.5], 1);
-        assert_eq!(out, vec![1.0, -1.0]);
+        let out = run(&mut p, &s, &[0.5; 4800], 1);
+        assert_eq!(*out.last().unwrap(), 1.0);
         assert!(s.take_clipped());
         assert!(!s.take_clipped());
     }
 
     #[test]
     fn stereo_becomes_mono() {
-        let s = Shared::default();
+        let s = plain();
         let mut p = Processor::new(48000, &s);
-        let out = run(&mut p, &s, &[0.2, 0.4, 0.6, 0.6], 2);
-        assert_eq!(out.len(), 2);
-        assert!((out[0] - 0.3).abs() < 1e-5 && (out[1] - 0.6).abs() < 1e-5);
+        let out = run(&mut p, &s, &[0.2, 0.4].repeat(4800), 2);
+        assert_eq!(out.len(), 4800);
+        assert!((out[4799] - 0.3).abs() < 1e-5);
     }
 }

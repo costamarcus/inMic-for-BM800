@@ -57,12 +57,15 @@ pub fn default_id(host: &Host) -> Option<String> {
 pub struct Capture {
     pub stream: Stream,
     pub recorder: Recorder,
+    pub sample_rate: u32,
+    /// Som original, para o teste de antes e depois.
+    pub raw: rtrb::Consumer<f32>,
     errors: Receiver<String>,
 }
 
 impl Capture {
     pub fn open(mic: &Mic, shared: &Arc<Shared>) -> Result<Self, String> {
-        let supported = mic.device.default_input_config().map_err(explain)?;
+        let supported = input_config(&mic.device).map_err(explain)?;
         let format = supported.sample_format();
         let sample_rate = supported.sample_rate();
         let mut config: StreamConfig = supported.into();
@@ -88,6 +91,20 @@ impl Capture {
     }
 }
 
+/// Prefere 48 kHz, a taxa em que a redução de ruído trabalha melhor.
+fn input_config(device: &Device) -> Result<cpal::SupportedStreamConfig, cpal::Error> {
+    let default = device.default_input_config()?;
+    if default.sample_rate() == 48_000 {
+        return Ok(default);
+    }
+    let better = device.supported_input_configs()?.find_map(|range| {
+        (range.channels() == default.channels() && range.sample_format() == default.sample_format())
+            .then(|| range.try_with_sample_rate(48_000))
+            .flatten()
+    });
+    Ok(better.unwrap_or(default))
+}
+
 fn build<T>(mic: &Mic, config: StreamConfig, shared: &Arc<Shared>) -> Result<Capture, String>
 where
     T: SizedSample,
@@ -95,6 +112,7 @@ where
 {
     let (recorder, mut feed): (Recorder, Feed) = Recorder::new(config.sample_rate);
     let (tx, errors) = channel();
+    let (mut raw_tx, raw) = rtrb::RingBuffer::new(config.sample_rate as usize);
     let shared = shared.clone();
     let mut processor = Processor::new(config.sample_rate, &shared);
     let channels = config.channels as usize;
@@ -104,7 +122,10 @@ where
             config,
             move |data: &[T], _: &_| {
                 let input = data.iter().map(|&s| f32::from_sample(s));
-                processor.process(input, channels, &shared, |v| feed.push(v));
+                processor.process(input, channels, &shared, |original, v| {
+                    let _ = raw_tx.push(original); // cheio quando ninguém está testando
+                    feed.push(v);
+                });
             },
             move |e: cpal::Error| match e.kind() {
                 // Avisos: a captura continua.
@@ -117,10 +138,10 @@ where
         )
         .map_err(explain)?;
     stream.play().map_err(explain)?;
-    Ok(Capture { stream, recorder, errors })
+    Ok(Capture { stream, recorder, sample_rate: config.sample_rate, raw, errors })
 }
 
-fn explain(e: cpal::Error) -> String {
+pub fn explain(e: cpal::Error) -> String {
     match e.kind() {
         ErrorKind::DeviceNotAvailable => DISCONNECTED.into(),
         ErrorKind::DeviceBusy => "Outro programa está usando o microfone.".into(),

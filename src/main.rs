@@ -2,8 +2,10 @@
 
 mod audio;
 mod dsp;
+mod preview;
 mod recorder;
 mod tray;
+mod voice;
 
 use std::{
     path::{Path, PathBuf},
@@ -14,6 +16,7 @@ use std::{
 use audio::{Capture, Mic};
 use dsp::{GAIN_MAX_DB, GAIN_MIN_DB, Shared, linear_to_db};
 use eframe::egui::{self, Color32, RichText};
+use preview::Preview;
 use recorder::Event;
 use tray::{Action, Tray};
 
@@ -40,9 +43,9 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([360.0, 500.0])
+            .with_inner_size([360.0, 540.0])
             .with_icon(tray::window_icon())
-            .with_min_inner_size([320.0, 500.0]),
+            .with_min_inner_size([320.0, 540.0]),
         #[cfg(target_os = "linux")]
         event_loop_builder: Some(Box::new(prefer_x11)),
         ..Default::default()
@@ -77,6 +80,8 @@ struct App {
     level_db: f32,
     clip_until: Option<Instant>,
     last_check: Instant,
+    tuning: bool, // tela de ajustes da voz
+    preview: Option<Preview>,
 }
 
 impl App {
@@ -100,6 +105,8 @@ impl App {
             level_db: METER_FLOOR_DB,
             clip_until: None,
             last_check: Instant::now(),
+            tuning: false,
+            preview: None,
         };
         app.refresh();
         app
@@ -144,6 +151,7 @@ impl App {
 
     /// Fecha a captura. Uma gravação em andamento é salva antes.
     fn close_capture(&mut self) {
+        self.preview = None;
         if let Some(Capture { recorder, stream, .. }) = self.capture.take() {
             drop(stream);
             for e in recorder.finish() {
@@ -183,7 +191,13 @@ impl App {
     }
 
     fn poll(&mut self, dt: f32) {
-        let Some(c) = &self.capture else { return };
+        let Some(c) = &mut self.capture else { return };
+        if let Some(p) = &mut self.preview
+            && let Err(e) = p.poll(c, &self.host, &self.shared)
+        {
+            self.preview = None;
+            self.message = Some((e, true));
+        }
         let mut error = c.error();
         // No Linux, o servidor de som passa a captura para outro microfone sem
         // avisar quando o atual é desconectado. Por isso confere a cada 2 s.
@@ -327,6 +341,105 @@ impl App {
         self.shared.gain_db.set(gain);
     }
 
+    fn voice_row(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let on = &self.shared.voice.on;
+            let mut value = on.load(Relaxed);
+            if switch(ui, &mut value, "Melhorar voz").changed() {
+                on.store(value, Relaxed);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let text = RichText::new("Ajustes").color(TEXT);
+                if ui.add(egui::Button::new(text).frame(false)).clicked() {
+                    self.tuning = true;
+                }
+            });
+        });
+    }
+
+    fn tuning_page(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Ajustes da voz").size(20.0).color(TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Voltar").clicked() {
+                    self.tuning = false;
+                    self.preview = None;
+                }
+            });
+        });
+        ui.add_space(16.0);
+        let v = &self.shared.voice;
+        let rate = self.capture.as_ref().map_or(48_000, |c| c.sample_rate);
+        let percent = |x: f32| format!("{:.0}%", x * 100.0);
+        let db = |x: f32| if x == 0.0 { "0 dB".into() } else { format!("{x:+.0} dB") };
+        let eq = -voice::EQ_RANGE_DB..=voice::EQ_RANGE_DB;
+        ui.add_enabled_ui(voice::denoise_supported(rate), |ui| {
+            tune(ui, "Reduzir ruído", &v.noise, 0.0..=1.0, 0.01, percent);
+        })
+        .response
+        .on_disabled_hover_text("Este microfone não trabalha em 44,1 ou 48 kHz.");
+        tune(ui, "Nivelar volume", &v.compressor, 0.0..=1.0, 0.01, percent);
+        tune(ui, "Graves", &v.low_db, eq.clone(), 1.0, db);
+        tune(ui, "Médios", &v.mid_db, eq.clone(), 1.0, db);
+        tune(ui, "Agudos", &v.high_db, eq, 1.0, db);
+        let mut cut = v.low_cut.load(Relaxed);
+        if switch(ui, &mut cut, "Cortar ronco e batidas na mesa").changed() {
+            v.low_cut.store(cut, Relaxed);
+        }
+        ui.add_space(20.0);
+        self.preview_controls(ui);
+        ui.add_space(8.0);
+        if let Some((text, true)) = &self.message {
+            ui.colored_label(ALERT, text);
+        }
+    }
+
+    fn preview_controls(&mut self, ui: &mut egui::Ui) {
+        let wide = |ui: &mut egui::Ui, text: &str, fill: Color32| {
+            let size = egui::vec2(ui.available_width(), 38.0);
+            let text = RichText::new(text).color(Color32::WHITE);
+            ui.vertical_centered(|ui| ui.add(egui::Button::new(text).fill(fill).min_size(size)))
+                .inner
+                .clicked()
+        };
+        match &self.preview {
+            None => {
+                let ready = self.capture.is_some();
+                let mut start = false;
+                ui.add_enabled_ui(ready, |ui| start = wide(ui, "Testar minha voz", PURPLE));
+                ui.label("Grava 5 segundos e repete para você comparar.");
+                if start && let Some(c) = &mut self.capture {
+                    self.message = None;
+                    self.preview = Some(Preview::start(c));
+                }
+            }
+            Some(p @ Preview::Listening { .. }) => {
+                let left = p.seconds_left().unwrap_or(0).max(1);
+                if wide(ui, &format!("Fale agora: {left} s"), BLUE_DEEP) {
+                    self.preview = None;
+                }
+                ui.label("Clique para cancelar.");
+            }
+            Some(Preview::Playing { after, .. }) => {
+                let on = after.load(Relaxed);
+                let mut stop = false;
+                ui.columns(3, |c| {
+                    if wide(&mut c[0], "Antes", if on { SURFACE } else { PURPLE }) {
+                        after.store(false, Relaxed);
+                    }
+                    if wide(&mut c[1], "Depois", if on { PURPLE } else { SURFACE }) {
+                        after.store(true, Relaxed);
+                    }
+                    stop = wide(&mut c[2], "Parar", SURFACE);
+                });
+                ui.label("Mexa nos ajustes e ouça a diferença na hora.");
+                if stop {
+                    self.preview = None;
+                }
+            }
+        }
+    }
+
     fn actions(&mut self, ui: &mut egui::Ui, muted: bool) {
         ui.columns(3, |cols| {
             let wide = |ui: &mut egui::Ui, enabled: bool, text: &str, on: bool| {
@@ -366,6 +479,64 @@ impl App {
             self.message = Some((format!("Não foi possível abrir: {e}"), true));
         }
     }
+}
+
+/// Uma linha com nome, controle deslizante e valor.
+fn tune(
+    ui: &mut egui::Ui,
+    name: &str,
+    target: &dsp::AtomicF32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f64,
+    show: impl Fn(f32) -> String,
+) {
+    ui.horizontal(|ui| {
+        ui.set_min_height(32.0);
+        let mut value = target.get();
+        let left = egui::Layout::left_to_right(egui::Align::Center);
+        ui.allocate_ui_with_layout(egui::vec2(104.0, 32.0), left, |ui| {
+            ui.set_min_width(104.0);
+            ui.label(name);
+        });
+        ui.spacing_mut().slider_width = (ui.available_width() - 60.0).max(60.0);
+        let slider = egui::Slider::new(&mut value, range).step_by(step).show_value(false);
+        if ui.add(slider.trailing_fill(true)).changed() {
+            target.set(value);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(show(value)).color(TEXT));
+        });
+    });
+}
+
+/// Chave liga e desliga, com o texto ao lado.
+fn switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let text = ui.painter().layout_no_wrap(label.to_owned(), font, TEXT);
+    let size = egui::vec2(38.0 + 10.0 + text.size().x, 28.0);
+    let (rect, mut response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *on, label)
+    });
+    let t = ui.ctx().animate_bool(response.id, *on);
+    let track = egui::Rect::from_min_size(
+        egui::pos2(rect.left(), rect.center().y - 10.0),
+        egui::vec2(38.0, 20.0),
+    );
+    let p = ui.painter();
+    p.rect_filled(track, 10.0, SURFACE_HOVER.lerp_to_gamma(PURPLE, t));
+    if response.has_focus() {
+        p.rect_stroke(track, 10.0, egui::Stroke::new(1.5, BLUE), egui::StrokeKind::Outside);
+    }
+    let x = egui::lerp(track.left() + 10.0..=track.right() - 10.0, t);
+    p.circle_filled(egui::pos2(x, track.center().y), 7.0, Color32::WHITE);
+    let at = egui::pos2(track.right() + 10.0, rect.center().y - text.size().y / 2.0);
+    p.galley(at, text, TEXT);
+    response
 }
 
 fn theme(ctx: &egui::Context) {
@@ -436,6 +607,10 @@ impl eframe::App for App {
         let clipping = self.clip_until.is_some_and(|t| t > Instant::now());
         let frame = egui::Frame::new().fill(BACKGROUND).inner_margin(24.0);
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            if self.tuning {
+                self.tuning_page(ui);
+                return;
+            }
             self.mic_menu(ui);
             ui.add_space(20.0);
             ui.vertical_centered(|ui| {
@@ -461,7 +636,9 @@ impl eframe::App for App {
                 });
             });
             self.gain(ui);
-            ui.add_space(12.0);
+            ui.add_space(6.0);
+            self.voice_row(ui);
+            ui.add_space(8.0);
             self.actions(ui, muted);
         });
     }
