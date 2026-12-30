@@ -48,7 +48,7 @@ No Linux, ele também vira o microfone padrão do sistema enquanto estiver ligad
 
 ## Limites da versão 0.0.1
 
-- Foi testada no Linux com um microfone simulado e, em parte, com um BM800 real. A versão de Windows ainda não foi testada em uso.
+- Foi testada no Linux com um microfone simulado e, em parte, com um BM800 real. No Windows, o GitHub testou a instalação, a abertura da janela e a desinstalação, mas ninguém testou ainda com um microfone.
 - Os ajustes voltam ao padrão quando o programa fecha.
 - A voz chega aos outros programas com um atraso de cerca de 0,1 segundo.
 

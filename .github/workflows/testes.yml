@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-22.04, windows-latest] # 22.04: o programa roda também em sistemas dessa época
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -21,9 +21,10 @@ jobs:
         run: |
           choco install nsis -y --no-progress
           cargo build --release --locked
+          $versao = [regex]::Match((Get-Content -Raw Cargo.toml), '(?m)^version = "(.+?)"').Groups[1].Value
           New-Item -ItemType Directory -Force dist | Out-Null
           python instalador/terceiros.py dist/LICENCAS-DE-TERCEIROS.txt
-          & "C:\Program Files (x86)\NSIS\makensis.exe" /DVERSAO=0.0.1 "/DEXE=..\target\release\inmic.exe" instalador\inmic.nsi
+          & "C:\Program Files (x86)\NSIS\makensis.exe" /DVERSAO=$versao "/DEXE=..\target\release\inmic.exe" instalador\inmic.nsi
       - name: Instalar, abrir e desinstalar
         if: runner.os == 'Windows'
         run: |
@@ -35,7 +36,7 @@ jobs:
           Start-Sleep 2
           & instalador\foto.ps1 dist\abertura.png
           Start-Sleep 8
-          & instalador\foto.ps1 dist\janela.png
+          & instalador\foto.ps1 dist\janela.png -Conferir
           if ($p.HasExited) { throw "O programa fechou sozinho, código $($p.ExitCode)" }
           $p.Refresh()
           if ($p.MainWindowTitle -ne "inMic for BM800") { throw "Janela inesperada: '$($p.MainWindowTitle)'" }
@@ -44,8 +45,34 @@ jobs:
           Start-Process -Wait "$d\desinstalar.exe" /S
           Start-Sleep 5
           if (Test-Path "$d\inmic.exe") { throw "Sobrou arquivo depois de desinstalar" }
+      - name: Montar o pacote de Linux
+        if: runner.os == 'Linux'
+        run: sh instalador/linux.sh
       - uses: actions/upload-artifact@v4
-        if: runner.os == 'Windows' && !cancelled()
+        if: ${{ !cancelled() }}
         with:
-          name: windows
+          name: ${{ runner.os }}
           path: dist/
+
+  # Uma tag como 0.0.1 publica exatamente os arquivos que passaram nos testes.
+  release:
+    if: github.ref_type == 'tag'
+    needs: testes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: baixados
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          grep -qx "version = \"$TAG\"" Cargo.toml
+          mkdir publicar
+          cp baixados/Linux/*-linux.tar.gz baixados/Linux/LICENCAS-DE-TERCEIROS.txt baixados/Windows/*-instalador-windows.exe publicar/
+          cd publicar
+          sha256sum *.exe *.tar.gz | tee SHA256SUMS.txt
+          gh release create "$TAG" * --repo "$GITHUB_REPOSITORY" --verify-tag --title "inMic for BM800 $TAG" --notes-file "../docs/notas/$TAG.md"
