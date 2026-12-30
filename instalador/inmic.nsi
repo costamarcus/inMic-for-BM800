@@ -3,6 +3,8 @@ Unicode true
 ManifestDPIAware true
 SetCompressor /SOLID lzma
 !include "MUI2.nsh"
+!include "FileFunc.nsh"
+!include "Sections.nsh"
 
 !define NOME "inMic for BM800"
 !define CHAVE "Software\Microsoft\Windows\CurrentVersion\Uninstall\inMic"
@@ -40,9 +42,28 @@ VIAddVersionKey /LANG=1046 "FileVersion" "${VERSAO}"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "PortugueseBR"
 
+; /ATUALIZAR: chamado pelo próprio inMic, que fecha logo depois.
+Var Atualizar
+
 Section "${NOME}" Programa
   SectionIn RO
   SetOutPath "$INSTDIR"
+  ; Espera até 20 s o programa aberto fechar.
+  StrCpy $1 0
+  espera:
+    IfFileExists "$INSTDIR\inmic.exe" 0 livre
+    ClearErrors
+    Delete "$INSTDIR\inmic.exe"
+    IfErrors 0 livre
+    IntOp $1 $1 + 1
+    IntCmp $1 40 ocupado
+    Sleep 500
+    Goto espera
+  ocupado:
+    MessageBox MB_ICONEXCLAMATION|MB_OK "Feche o ${NOME} e tente de novo." /SD IDOK
+    SetErrorLevel 2
+    Abort
+  livre:
   File "/oname=inmic.exe" "${EXE}"
   File "/oname=LICENCA.txt" "..\LICENSE"
   File "..\dist\LICENCAS-DE-TERCEIROS.txt"
@@ -62,6 +83,23 @@ Section "Atalho na área de trabalho" Atalho
   CreateShortcut "$DESKTOP\${NOME}.lnk" "$INSTDIR\inmic.exe"
 SectionEnd
 
+Function .onInit
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/ATUALIZAR" $1
+  IfErrors fim
+  StrCpy $Atualizar 1
+  ; Não recria um atalho que a pessoa apagou.
+  IfFileExists "$DESKTOP\${NOME}.lnk" fim
+  !insertmacro UnselectSection ${Atalho}
+  fim:
+FunctionEnd
+
+Function .onInstSuccess
+  StrCmp $Atualizar 1 0 +2
+  Exec '"$INSTDIR\inmic.exe"'
+FunctionEnd
+
 ; As gravações da pessoa ficam em Música e nunca são apagadas.
 Section "Uninstall"
   Delete "$INSTDIR\inmic.exe"
@@ -72,6 +110,7 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\${NOME}.lnk"
   Delete "$DESKTOP\${NOME}.lnk"
   Delete "$APPDATA\InCube\inMic\config\abertura-vista"
+  Delete "$APPDATA\InCube\inMic\config\ajustes"
   RMDir "$APPDATA\InCube\inMic\config"
   RMDir "$APPDATA\InCube\inMic"
   RMDir "$APPDATA\InCube"

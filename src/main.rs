@@ -2,13 +2,16 @@
 
 mod audio;
 mod brand;
+mod character;
 mod dsp;
 mod effects;
 mod live;
 mod playback;
 mod preview;
 mod recorder;
+mod store;
 mod tray;
+mod update;
 mod virtual_mic;
 mod voice;
 
@@ -20,6 +23,7 @@ use std::{
 
 use audio::{Capture, Mic};
 use brand::Intro;
+use character::{KNOBS, PRESETS};
 use dsp::{GAIN_MAX_DB, GAIN_MIN_DB, Shared, linear_to_db};
 use effects::Effect;
 use eframe::egui::{self, Color32, RichText};
@@ -28,6 +32,7 @@ use playback::Playback;
 use preview::Preview;
 use recorder::Event;
 use tray::{Action, Tray};
+use update::Updater;
 use virtual_mic::VirtualMic;
 
 const BACKGROUND: Color32 = Color32::from_rgb(17, 16, 31);
@@ -63,10 +68,19 @@ fn main() -> eframe::Result {
         event_loop_builder: Some(Box::new(prefer_x11)),
         ..Default::default()
     };
+    let updater = Updater::default();
+    let for_app = updater.clone();
     let result = eframe::run_native(brand::APP, options, Box::new(|cc| {
         theme(&cc.egui_ctx);
-        Ok(Box::new(App::new(&cc.egui_ctx)))
+        Ok(Box::new(App::new(&cc.egui_ctx, for_app)))
     }));
+    if let update::State::Ready(ready) = updater.state()
+        && let Err(e) = update::finish(&ready)
+    {
+        eprintln!("Não foi possível atualizar: {e}");
+        #[cfg(windows)]
+        show_error(&format!("Não foi possível atualizar: {e}"));
+    }
     #[cfg(windows)]
     if let Err(e) = &result {
         show_error(&format!("Não foi possível abrir a janela: {e}"));
@@ -98,7 +112,22 @@ fn prefer_x11(builder: &mut eframe::EventLoopBuilder<eframe::UserEvent>) {
     }
 }
 
+/// O que o painel lateral mostra.
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Voices,
+    Effects,
+    Tuning,
+}
+
 struct App {
+    updater: Updater,
+    /// Janela com as novidades da versão nova.
+    news: bool,
+    tab: Tab,
+    /// Ajustes como estão no disco.
+    stored: String,
+    last_store: Instant,
     tray: Option<Tray>,
     host: cpal::Host,
     mics: Vec<Mic>,
@@ -121,19 +150,27 @@ struct App {
 }
 
 impl App {
-    fn new(ctx: &egui::Context) -> Self {
+    fn new(ctx: &egui::Context, updater: Updater) -> Self {
+        let shared = Arc::<Shared>::default();
+        store::load(&shared);
+        updater.check(true);
         let folder = directories::UserDirs::new()
             .map(|d| d.audio_dir().or(d.document_dir()).unwrap_or(d.home_dir()).to_owned())
             .unwrap_or_else(|| PathBuf::from("."))
             .join("Microfone");
         let mut app = Self {
+            updater,
+            news: false,
+            tab: Tab::Voices,
+            stored: store::to_text(&shared),
+            last_store: Instant::now(),
             // Sem bandeja no sistema, o programa funciona do mesmo jeito.
             tray: Tray::new(ctx).inspect_err(|e| eprintln!("Bandeja indisponível: {e}")).ok(),
             host: audio::host(),
             mics: vec![],
             selected: None,
             capture: None,
-            shared: Arc::default(),
+            shared,
             recording: false,
             folder,
             last_saved: None,
@@ -258,7 +295,20 @@ impl App {
         }
     }
 
+    /// Guarda os ajustes no disco quando mudaram.
+    fn store(&mut self) {
+        self.last_store = Instant::now();
+        let text = store::to_text(&self.shared);
+        if text != self.stored {
+            store::save(&text);
+            self.stored = text;
+        }
+    }
+
     fn poll(&mut self, dt: f32) {
+        if self.last_store.elapsed() > Duration::from_secs(3) {
+            self.store();
+        }
         if let Some(p) = &self.playback {
             if p.failed() {
                 self.message = Some(("A saída de som parou de funcionar.".into(), true));
@@ -433,7 +483,7 @@ impl App {
                 on.store(value, Relaxed);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut button = egui::Button::new("Ajustes e efeitos");
+                let mut button = egui::Button::new("Vozes e efeitos");
                 if self.tuning {
                     button = button.fill(BLUE_DEEP);
                 }
@@ -458,21 +508,75 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
     }
 
-    fn effect_buttons(&mut self, ui: &mut egui::Ui) {
+    /// Original, masculina ou feminina, e as cinco vozes de cada.
+    fn voices_tab(&mut self, ui: &mut egui::Ui) {
+        let c = &self.shared.voice.character;
+        let chosen = c.preset();
+        let group = chosen.map(|i| PRESETS[i].female);
+        row(ui, |ui| {
+            ui.label(RichText::new("Voz").color(TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (name, value) in [("Feminina", Some(true)), ("Masculina", Some(false)), ("Minha", None)] {
+                    if option(ui, name, group == value) && group != value {
+                        let first = value.map(|f| PRESETS.iter().position(|p| p.female == f));
+                        let n = first.flatten().map_or(0, |i| i + 1);
+                        c.chosen.store(n as u8, Relaxed);
+                    }
+                }
+            });
+        });
+        let Some(chosen) = chosen else {
+            ui.add_space(8.0);
+            ui.label("Sua voz, sem transformação. Escolha Masculina ou Feminina para ver as vozes prontas.");
+            return;
+        };
+        let names: Vec<_> =
+            (0..PRESETS.len()).filter(|&i| PRESETS[i].female == PRESETS[chosen].female).collect();
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.columns(names.len(), |cols| {
+            for (ui, &i) in cols.iter_mut().zip(&names) {
+                if chip(ui, PRESETS[i].name, i == chosen) {
+                    c.chosen.store(i as u8 + 1, Relaxed);
+                }
+            }
+        });
+        let knobs = &c.knobs[chosen];
+        ui.horizontal(|ui| {
+            ui.set_min_height(24.0);
+            ui.label(PRESETS[chosen].about);
+            let changed = knobs.iter().any(|k| (k.get() - 0.5).abs() > 0.001);
+            if changed {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let text = RichText::new("Restaurar").color(BLUE);
+                    let button = egui::Button::new(text).frame(false);
+                    if ui.add(button).on_hover_text("Volta a voz ao jeito original").clicked() {
+                        knobs.iter().for_each(|k| k.set(0.5));
+                    }
+                });
+            }
+        });
+        for (name, knob) in KNOBS.iter().zip(knobs) {
+            tune(ui, name, knob, 0.0..=1.0, 0.01, percent);
+        }
+    }
+
+    fn effects_tab(&mut self, ui: &mut egui::Ui) {
         let setting = &self.shared.voice.effect;
         let current = Effect::from_u8(setting.load(Relaxed));
-        for row in Effect::ALL.chunks(3) {
+        for line in Effect::ALL.chunks(3) {
             ui.columns(3, |cols| {
-                for (ui, &effect) in cols.iter_mut().zip(row) {
-                    let size = egui::vec2(ui.available_width(), 34.0);
-                    let fill = if effect == current { PURPLE } else { SURFACE };
-                    let button = egui::Button::new(effect.name()).fill(fill).min_size(size);
-                    if ui.vertical_centered(|ui| ui.add(button)).inner.clicked() {
+                for (ui, &effect) in cols.iter_mut().zip(line) {
+                    if chip(ui, effect.name(), effect == current) {
                         setting.store(effect as u8, Relaxed);
                     }
                 }
             });
         }
+        ui.add_enabled_ui(current != Effect::None, |ui| {
+            tune(ui, "Intensidade", &self.shared.voice.effect_amount, 0.0..=1.0, 0.01, percent);
+        });
+        ui.label("O efeito entra depois da voz escolhida.");
     }
 
     fn monitor_row(&mut self, ui: &mut egui::Ui) {
@@ -505,17 +609,32 @@ impl App {
         }
     }
 
-    fn tuning_panel(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Efeitos").color(TEXT));
-        self.effect_buttons(ui);
-        let has_effect = self.shared.voice.effect.load(Relaxed) != Effect::None as u8;
-        let percent = |x: f32| format!("{:.0}%", x * 100.0);
-        ui.add_enabled_ui(has_effect, |ui| {
-            let amount = &self.shared.voice.effect_amount;
-            tune(ui, "Intensidade", amount, 0.0..=1.0, 0.01, percent);
+    fn side_panel(&mut self, ui: &mut egui::Ui) {
+        ui.columns(3, |cols| {
+            let tabs = [("Vozes", Tab::Voices), ("Efeitos", Tab::Effects), ("Ajustes", Tab::Tuning)];
+            for (ui, (name, tab)) in cols.iter_mut().zip(tabs) {
+                if heading(ui, name, self.tab == tab) {
+                    self.tab = tab;
+                }
+            }
         });
-        ui.add_space(8.0);
-        ui.label(RichText::new("Ajustes da voz").color(TEXT));
+        ui.add_space(6.0);
+        // A parte de baixo não muda de lugar ao trocar de aba.
+        let size = egui::vec2(ui.available_width(), 372.0);
+        ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.set_min_size(size);
+            match self.tab {
+                Tab::Voices => self.voices_tab(ui),
+                Tab::Effects => self.effects_tab(ui),
+                Tab::Tuning => self.tuning_tab(ui),
+            }
+        });
+        self.monitor_row(ui);
+        ui.add_space(4.0);
+        self.preview_controls(ui);
+    }
+
+    fn tuning_tab(&mut self, ui: &mut egui::Ui) {
         let v = &self.shared.voice;
         let rate = self.capture.as_ref().map_or(48_000, |c| c.sample_rate);
         let db = |x: f32| if x == 0.0 { "0 dB".into() } else { format!("{x:+.0} dB") };
@@ -530,13 +649,11 @@ impl App {
         tune(ui, "Médios", &v.mid_db, eq.clone(), 1.0, db);
         tune(ui, "Agudos", &v.high_db, eq, 1.0, db);
         let mut cut = v.low_cut.load(Relaxed);
-        if switch(ui, &mut cut, "Cortar ronco e batidas na mesa").changed() {
-            v.low_cut.store(cut, Relaxed);
-        }
-        ui.add_space(12.0);
-        self.monitor_row(ui);
-        ui.add_space(8.0);
-        self.preview_controls(ui);
+        row(ui, |ui| {
+            if switch(ui, &mut cut, "Cortar ronco e batidas na mesa").changed() {
+                v.low_cut.store(cut, Relaxed);
+            }
+        });
     }
 
     fn preview_controls(&mut self, ui: &mut egui::Ui) {
@@ -634,6 +751,103 @@ impl App {
         }
     }
 
+    /// Direitos à esquerda e versão à direita, que também procura atualização.
+    fn footer(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.set_min_height(24.0);
+            let (mark, _) = ui.allocate_exact_size(egui::vec2(18.0, 20.0), egui::Sense::hover());
+            brand::logo(ui.painter(), mark.center(), 18.0);
+            ui.label(RichText::new(brand::COPYRIGHT).size(12.0).color(FAINT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (text, color) = match self.updater.state() {
+                    update::State::Idle => (format!("Versão {}", update::VERSION), FAINT),
+                    update::State::Checking => ("Procurando…".into(), FAINT),
+                    update::State::Latest => (format!("Versão {}, a mais nova", update::VERSION), FAINT),
+                    update::State::Available(r) => (format!("Atualizar para {}", r.version), BLUE),
+                    update::State::Downloading(_, p) => (format!("Baixando {}", percent(p)), BLUE),
+                    update::State::Ready(_) => ("Atualizando…".into(), BLUE),
+                    update::State::Failed(_) => ("Atualização falhou".into(), ALERT),
+                };
+                let button = egui::Button::new(RichText::new(text).size(12.0).color(color)).frame(false);
+                if ui.add(button).on_hover_text("Procurar atualização").clicked() {
+                    match self.updater.state() {
+                        update::State::Idle | update::State::Latest => self.updater.check(false),
+                        update::State::Checking | update::State::Ready(_) => {}
+                        _ => self.news = true,
+                    }
+                }
+            });
+        });
+    }
+
+    /// Novidades da versão nova e o botão de atualizar.
+    fn news_window(&mut self, ctx: &egui::Context) {
+        let state = self.updater.state();
+        if let update::State::Ready(_) = state
+            && !self.recording
+        {
+            // A troca acontece em `main`, depois que tudo aqui foi fechado.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if !self.news {
+            return;
+        }
+        let frame = egui::Frame::new().fill(PANEL).corner_radius(16.0).inner_margin(20.0);
+        let modal = egui::Modal::new(egui::Id::unique("novidades")).frame(frame).show(ctx, |ui| {
+            ui.set_width(280.0);
+            let title = |ui: &mut egui::Ui, text: &str| {
+                ui.label(RichText::new(text).size(18.0).color(TEXT));
+            };
+            match &state {
+                update::State::Available(r) | update::State::Downloading(r, _) => {
+                    title(ui, &format!("Versão {}", r.version));
+                    let height = 300.0;
+                    egui::ScrollArea::vertical().max_height(height).show(ui, |ui| notes(ui, &r.notes));
+                    ui.add_space(8.0);
+                    if let update::State::Downloading(_, p) = &state {
+                        ui.add(egui::ProgressBar::new(*p).fill(PURPLE).text(percent(*p)));
+                        ui.label("O inMic fecha e abre de novo no final.");
+                    } else {
+                        if self.recording {
+                            ui.label("Pare a gravação para atualizar.");
+                        }
+                        ui.columns(2, |c| {
+                            if chip(&mut c[0], "Depois", false) {
+                                self.news = false;
+                            }
+                            let update = c[1].add_enabled_ui(!self.recording, |ui| {
+                                chip(ui, "Atualizar agora", true)
+                            });
+                            if update.inner {
+                                self.updater.download(r.clone());
+                            }
+                        });
+                    }
+                }
+                update::State::Failed(e) => {
+                    title(ui, "Não deu para atualizar");
+                    ui.label(e);
+                    ui.hyperlink_to("Baixar pela página do GitHub", update::PAGE);
+                    ui.columns(2, |c| {
+                        if chip(&mut c[0], "Fechar", false) {
+                            self.news = false;
+                        }
+                        if chip(&mut c[1], "Tentar de novo", true) {
+                            self.updater.check(false);
+                        }
+                    });
+                }
+                update::State::Checking => {
+                    ui.label("Procurando atualização…");
+                }
+                _ => self.news = false,
+            }
+        });
+        if modal.should_close() {
+            self.news = false;
+        }
+    }
+
     fn open_folder(&mut self) {
         let opened = std::fs::create_dir_all(&self.folder)
             .and_then(|_| open::that_detached(&self.folder));
@@ -645,32 +859,153 @@ impl App {
     }
 }
 
-/// Uma linha com nome, controle deslizante e valor.
+/// Mostra as notas da release: títulos, itens e texto corrido.
+fn notes(ui: &mut egui::Ui, text: &str) {
+    for line in text.lines().map(str::trim_end).filter(|l| !l.is_empty()) {
+        let clean = line.replace("**", "").replace('`', "");
+        if clean.starts_with('#') {
+            ui.add_space(6.0);
+            ui.label(RichText::new(clean.trim_start_matches('#').trim()).color(TEXT));
+        } else if let Some(item) = clean.trim_start().strip_prefix("- ") {
+            ui.label(format!("• {item}"));
+        } else {
+            ui.label(clean);
+        }
+    }
+}
+
+fn percent(x: f32) -> String {
+    format!("{:.0}%", x * 100.0)
+}
+
+/// Faixa arredondada que agrupa um ajuste.
+fn row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().fill(BACKGROUND).corner_radius(12.0).inner_margin(egui::Margin::symmetric(14, 4)).show(ui, |ui| {
+        let size = egui::vec2(ui.available_width(), 40.0);
+        ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_size(size);
+            add(ui);
+        });
+    });
+}
+
+/// Uma das opções lado a lado de uma linha.
+fn option(ui: &mut egui::Ui, name: &str, on: bool) -> bool {
+    let (fill, ink) = if on { (SURFACE_HOVER, TEXT) } else { (Color32::TRANSPARENT, SOFT) };
+    let mut button = egui::Button::new(RichText::new(name).color(ink)).selected(on);
+    button = button.fill(fill).min_size(egui::vec2(0.0, 32.0));
+    ui.spacing_mut().button_padding.x = 9.0;
+    ui.add(button).clicked()
+}
+
+/// Botão que ocupa a coluna toda e fica roxo quando escolhido.
+fn chip(ui: &mut egui::Ui, name: &str, on: bool) -> bool {
+    let size = egui::vec2(ui.available_width(), 34.0);
+    ui.spacing_mut().button_padding.x = 2.0;
+    let ink = if on { Color32::WHITE } else { TEXT };
+    let button = egui::Button::new(RichText::new(name).color(ink))
+        .fill(if on { PURPLE } else { SURFACE })
+        .min_size(size);
+    ui.vertical_centered(|ui| ui.add(button)).inner.clicked()
+}
+
+/// Aba do painel, com um traço embaixo da atual.
+fn heading(ui: &mut egui::Ui, name: &str, on: bool) -> bool {
+    let size = egui::vec2(ui.available_width(), 34.0);
+    let text = RichText::new(name).color(if on { TEXT } else { SOFT });
+    let button = egui::Button::new(text).fill(Color32::TRANSPARENT).min_size(size);
+    let r = ui.vertical_centered(|ui| ui.add(button)).inner;
+    if on {
+        let y = r.rect.bottom() + 1.0;
+        let x = egui::Rangef::point(r.rect.center().x).expand(22.0);
+        ui.painter().hline(x, y, egui::Stroke::new(2.0, PURPLE));
+    }
+    r.clicked()
+}
+
+/// Uma linha com nome, controle e valor. Dois cliques voltam ao meio.
 fn tune(
     ui: &mut egui::Ui,
     name: &str,
     target: &dsp::AtomicF32,
     range: std::ops::RangeInclusive<f32>,
-    step: f64,
+    step: f32,
     show: impl Fn(f32) -> String,
 ) {
-    ui.horizontal(|ui| {
-        ui.set_min_height(32.0);
-        let mut value = target.get();
+    row(ui, |ui| {
         let left = egui::Layout::left_to_right(egui::Align::Center);
-        ui.allocate_ui_with_layout(egui::vec2(104.0, 32.0), left, |ui| {
-            ui.set_min_width(104.0);
-            ui.label(name);
+        ui.allocate_ui_with_layout(egui::vec2(98.0, 40.0), left, |ui| {
+            ui.set_min_width(98.0);
+            ui.label(RichText::new(name).color(TEXT));
         });
-        ui.spacing_mut().slider_width = (ui.available_width() - 60.0).max(60.0);
-        let slider = egui::Slider::new(&mut value, range).step_by(step).show_value(false);
-        if ui.add(slider.trailing_fill(true)).changed() {
-            target.set(value);
-        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(show(value)).color(TEXT));
+            let mut value = target.get();
+            let width = 48.0;
+            let (area, _) = ui.allocate_exact_size(egui::vec2(width, 40.0), egui::Sense::hover());
+            if ticks(ui, name, &mut value, range, step) {
+                target.set(value);
+            }
+            let font = egui::FontId::proportional(14.0);
+            let at = area.right_center();
+            let ink = if ui.is_enabled() { TEXT } else { FAINT };
+            ui.painter().text(at, egui::Align2::RIGHT_CENTER, show(value), font, ink);
         });
     });
+}
+
+/// Controle deslizante com marcações. Devolve se o valor mudou.
+fn ticks(
+    ui: &mut egui::Ui,
+    name: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+) -> bool {
+    let (min, max) = (*range.start(), *range.end());
+    let size = egui::vec2(ui.available_width(), 36.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+    let inner = rect.shrink2(egui::vec2(6.0, 0.0));
+    let before = *value;
+    if response.double_clicked() {
+        *value = (min + max) / 2.0;
+    } else if let Some(p) = response.interact_pointer_pos().filter(|_| response.dragged() || response.clicked()) {
+        *value = egui::remap_clamp(p.x, inner.x_range(), min..=max);
+        response.request_focus();
+    }
+    if response.has_focus() {
+        // As setas mexem no valor em vez de mudar de controle.
+        ui.memory_mut(|m| {
+            let filter = egui::EventFilter { horizontal_arrows: true, ..Default::default() };
+            m.set_focus_lock_filter(response.id, filter);
+        });
+        let by = |key| ui.input(|i| i.num_presses(key)) as f32;
+        let jump = (step * 5.0).min((max - min) / 20.0).max(step);
+        *value += jump * (by(egui::Key::ArrowRight) - by(egui::Key::ArrowLeft));
+    }
+    *value = ((*value / step).round() * step).clamp(min, max);
+    response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), *value as f64, name));
+
+    let t = egui::remap(*value, min..=max, 0.0..=1.0);
+    let x = egui::lerp(inner.x_range(), t);
+    let y = rect.center().y;
+    let p = ui.painter();
+    const COUNT: usize = 11;
+    for i in 0..COUNT {
+        let at = egui::lerp(inner.x_range(), i as f32 / (COUNT - 1) as f32);
+        // As marcações perto do valor ficam mais claras.
+        let near = (1.0 - (at - x).abs() / (inner.width() * 0.35)).clamp(0.0, 1.0);
+        let color = SURFACE_HOVER.lerp_to_gamma(SOFT, near);
+        p.vline(at, egui::Rangef::point(y).expand(7.0), egui::Stroke::new(1.5, color));
+    }
+    let hot = response.hovered() || response.dragged() || response.has_focus();
+    let tall = if hot { 26.0 } else { 23.0 };
+    let pill = egui::Rect::from_center_size(egui::pos2(x, y), egui::vec2(8.0, tall));
+    let color = if ui.is_enabled() { BLUE.lerp_to_gamma(PURPLE, t) } else { FAINT };
+    p.rect_filled(pill, 4.0, color);
+    if response.has_focus() {
+        p.rect_stroke(pill.expand(2.0), 6.0, egui::Stroke::new(1.0, BLUE), egui::StrokeKind::Outside);
+    }
+    *value != before
 }
 
 /// Chave liga e desliga, com o texto ao lado.
@@ -783,7 +1118,7 @@ impl eframe::App for App {
                 .resizable(false)
                 .show_separator_line(false)
                 .frame(egui::Frame::new().fill(PANEL).inner_margin(24.0))
-                .show(ui, |ui| self.tuning_panel(ui));
+                .show(ui, |ui| self.side_panel(ui));
         }
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             self.mic_menu(ui);
@@ -827,21 +1162,14 @@ impl eframe::App for App {
             ui.add_space(8.0);
             self.actions(ui, muted);
             ui.add_space(4.0);
-            let (rect, _) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), 20.0),
-                egui::Sense::hover(),
-            );
-            let font = egui::FontId::proportional(12.0);
-            let text = ui.painter().layout_no_wrap(brand::COPYRIGHT.to_owned(), font, FAINT);
-            let left = rect.center().x - (text.size().x + 22.0) / 2.0;
-            brand::logo(ui.painter(), egui::pos2(left + 8.0, rect.center().y), 18.0);
-            let at = egui::pos2(left + 22.0, rect.center().y - text.size().y / 2.0);
-            ui.painter().galley(at, text, FAINT);
+            self.footer(ui);
         });
+        self.news_window(ui.ctx());
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.virtual_mic = None; // devolve o microfone padrão do sistema
         self.close_capture();
+        self.store();
     }
 }

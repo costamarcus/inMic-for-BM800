@@ -1,11 +1,12 @@
 //! Melhoria da voz: corte de graves, redução de ruído, equalizador,
-//! compressor, limitador e efeito, nessa ordem.
+//! compressor, limitador, voz pronta e efeito, nessa ordem.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
 use nnnoiseless::DenoiseState;
 
 use crate::{
+    character::{self, Character},
     dsp::{AtomicF32, db_to_linear, linear_to_db},
     effects::{Effect, Effects},
 };
@@ -28,6 +29,7 @@ pub struct Settings {
     /// Um `Effect`. Vale mesmo com a melhoria desligada.
     pub effect: AtomicU8,
     pub effect_amount: AtomicF32, // 0 a 1
+    pub character: character::Settings,
 }
 
 impl Default for Settings {
@@ -42,6 +44,7 @@ impl Default for Settings {
             high_db: AtomicF32::new(0.0),
             effect: AtomicU8::new(Effect::None as u8),
             effect_amount: AtomicF32::new(0.5),
+            character: character::Settings::default(),
         }
     }
 }
@@ -57,6 +60,7 @@ impl Settings {
         self.high_db.set(other.high_db.get());
         self.effect.store(other.effect.load(Relaxed), Relaxed);
         self.effect_amount.set(other.effect_amount.get());
+        self.character.copy_from(&other.character);
     }
 }
 
@@ -129,7 +133,7 @@ impl Biquad {
     }
 
     /// Troca a curva sem zerar a memória, para não estalar.
-    fn retune(&mut self, new: Self) {
+    pub fn retune(&mut self, new: Self) {
         (self.b, self.a) = (new.b, new.a);
     }
 
@@ -141,7 +145,27 @@ impl Biquad {
     }
 }
 
+/// Não deixa o som passar do teto: baixa na hora e volta aos poucos.
+pub struct Limiter {
+    gain: f32,
+    release: f32,
+}
+
+impl Limiter {
+    pub fn new(rate: f32) -> Self {
+        Self { gain: 1.0, release: 1.0 - (-1.0 / (0.08 * rate)).exp() }
+    }
+    pub fn run(&mut self, x: f32) -> f32 {
+        self.gain += (1.0 - self.gain) * self.release;
+        if x.abs() * self.gain > CEILING {
+            self.gain = CEILING / x.abs();
+        }
+        x * self.gain
+    }
+}
+
 pub struct Voice {
+    character: Character,
     effects: Effects,
     rate: f32,
     denoiser: Option<Box<DenoiseState<'static>>>,
@@ -167,8 +191,7 @@ pub struct Voice {
     envelope: f32,
     attack: f32,
     release: f32,
-    limiter: f32,
-    limiter_release: f32,
+    limiter: Limiter,
     // Valores do bloco atual
     on: bool,
     cut: bool,
@@ -185,6 +208,7 @@ impl Voice {
         // Dois filtros em série formam um corte de 24 dB por oitava.
         let cut = |q| Biquad::new(Shape::HighPass { q }, 80.0, 0.0, rate);
         let mut v = Self {
+            character: Character::new(rate),
             effects: Effects::new(rate),
             rate,
             denoiser: denoise_supported(sample_rate).then(DenoiseState::new),
@@ -207,8 +231,7 @@ impl Voice {
             envelope: 0.0,
             attack: coef(5.0),
             release: coef(120.0),
-            limiter: 1.0,
-            limiter_release: coef(80.0),
+            limiter: Limiter::new(rate),
             on: true,
             cut: true,
             noise: 0.0,
@@ -232,6 +255,7 @@ impl Voice {
     pub fn update(&mut self, s: &Settings) {
         let effect = Effect::from_u8(s.effect.load(Relaxed));
         self.effects.update(effect, s.effect_amount.get());
+        self.character.update(&s.character);
         self.on = s.on.load(Relaxed);
         self.cut = s.low_cut.load(Relaxed);
         self.noise = s.noise.get();
@@ -251,7 +275,7 @@ impl Voice {
 
     pub fn run(&mut self, x: f32) -> f32 {
         let enhanced = self.enhance(x);
-        self.effects.run(enhanced)
+        self.effects.run(self.character.run(enhanced))
     }
 
     fn enhance(&mut self, x: f32) -> f32 {
@@ -324,12 +348,7 @@ impl Voice {
             self.slope * over
         };
         let y = x * db_to_linear(self.makeup - reduction);
-        // Limitador: baixa na hora, volta aos poucos.
-        self.limiter += (1.0 - self.limiter) * self.limiter_release;
-        if y.abs() * self.limiter > CEILING {
-            self.limiter = CEILING / y.abs();
-        }
-        y * self.limiter
+        self.limiter.run(y)
     }
 }
 

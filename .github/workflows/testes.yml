@@ -40,7 +40,18 @@ jobs:
           if ($p.HasExited) { throw "O programa fechou sozinho, código $($p.ExitCode)" }
           $p.Refresh()
           if ($p.MainWindowTitle -ne "inMic for BM800") { throw "Janela inesperada: '$($p.MainWindowTitle)'" }
+          # Atualização: o instalador espera o programa fechar, troca e abre de novo.
+          Remove-Item "$([Environment]::GetFolderPath('Desktop'))\inMic for BM800.lnk"
+          $i = Start-Process (Get-Item dist\*-instalador-windows.exe) "/S /ATUALIZAR" -PassThru
+          Start-Sleep 3
+          if ($i.HasExited) { throw "O instalador não esperou o programa fechar" }
           Stop-Process $p
+          $i.WaitForExit(30000) | Out-Null
+          Start-Sleep 5
+          $n = Get-Process inmic
+          if ($n.Id -eq $p.Id -or $n.MainWindowTitle -ne "inMic for BM800") { throw "O programa não abriu depois de atualizar" }
+          if (Test-Path "$([Environment]::GetFolderPath('Desktop'))\inMic for BM800.lnk") { throw "A atualização recriou o atalho apagado" }
+          Stop-Process $n
           Start-Sleep 1
           Start-Process -Wait "$d\desinstalar.exe" /S
           Start-Sleep 5
@@ -63,6 +74,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # as notas listam tudo desde a versão anterior
       - uses: actions/download-artifact@v4
         with:
           path: baixados
@@ -75,10 +88,12 @@ jobs:
           cp baixados/Linux/*-linux.tar.gz baixados/Linux/LICENCAS-DE-TERCEIROS.txt baixados/Windows/*-instalador-windows.exe publicar/
           cd publicar
           sha256sum *.exe *.tar.gz | tee SHA256SUMS.txt
+          python3 ../instalador/notas.py "$TAG" > ../notas.md
           # A release pode já existir, se a tag foi criada junto com ela.
           export GH_REPO="$GITHUB_REPOSITORY"
           if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release edit "$TAG" --title "inMic for BM800 $TAG" --notes-file ../notas.md
             gh release upload "$TAG" * --clobber
           else
-            gh release create "$TAG" * --verify-tag --title "inMic for BM800 $TAG" --notes-file "../docs/notas/$TAG.md"
+            gh release create "$TAG" * --verify-tag --title "inMic for BM800 $TAG" --notes-file ../notas.md
           fi

@@ -147,7 +147,11 @@ fn draw(p: &Painter, center: Pos2, t: f32) {
     write(below + vec2(0.0, 34.0), "por InCube", 17.0, SOFT);
 }
 
-fn seen_file() -> Option<PathBuf> {
+pub fn config_folder() -> Option<PathBuf> {
     let dirs = directories::ProjectDirs::from("", "InCube", "inMic")?;
-    Some(dirs.config_dir().join("abertura-vista"))
+    Some(dirs.config_dir().to_owned())
+}
+
+fn seen_file() -> Option<PathBuf> {
+    Some(config_folder()?.join("abertura-vista"))
 }

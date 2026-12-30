@@ -1,8 +1,8 @@
 <p align="center"><img src="assets/incube.svg" width="96" alt="Logo da InCube: um cubo dentro do outro"></p>
 <h1 align="center">inMic for BM800</h1>
-<p align="center">Grave, melhore a voz e use efeitos em qualquer programa. Para Linux e Windows.</p>
+<p align="center">Grave, melhore a voz e troque de voz em qualquer programa. Para Linux e Windows.</p>
 
-![Tela principal, com os ajustes e efeitos abertos ao lado](docs/tela.png)
+![Tela principal, com as vozes prontas abertas ao lado](docs/tela.png)
 
 <p align="center"><img src="docs/abertura.png" width="240" alt="Animação da primeira abertura, com a logo e o nome do aplicativo"></p>
 
@@ -10,9 +10,11 @@
 
 - **Grava** em WAV, com nível do som, ganho e mudo.
 - **Melhora a voz:** reduz ruído, nivela o volume, corta ronco e ajusta graves, médios e agudos.
+- **Troca a voz:** cinco masculinas (Carlos, Alex, Bruno, Rafael e Heitor) e cinco femininas (Ana, Sofia, Helena, Laura e Júlia), com ajuste de tom, timbre, entonação e brilho.
 - **Aplica efeitos:** voz grave, voz aguda, robô, eco e rádio, com intensidade ajustável.
 - **Funciona em outros programas**, como Discord, OBS e Meet, por meio de um microfone virtual.
 - **Deixa ouvir na hora:** retorno ao vivo no fone e comparação de antes e depois.
+- **Atualiza com um clique** quando sai uma versão nova.
 - **Fica na bandeja do sistema**, com atalhos para gravar e silenciar.
 
 Foi feito para o BM800 ligado por USB, mas aceita qualquer microfone que o sistema reconheça.
@@ -23,7 +25,7 @@ Baixe a versão mais recente na página de [Releases](../../releases).
 
 ### Windows
 
-1. Abra `inMic-for-BM800-0.0.1-instalador-windows.exe` e siga os passos.
+1. Abra o arquivo que termina em `-instalador-windows.exe` e siga os passos.
 2. O Windows pode mostrar um aviso, porque o instalador não tem assinatura digital. Clique em **Mais informações** e em **Executar assim mesmo**.
 3. Para usar a voz em outros programas, instale também o [VB-CABLE](https://vb-audio.com/Cable/).
 
@@ -32,8 +34,8 @@ O VB-CABLE é um produto da VB-Audio, distribuído como donationware: é gratuit
 ### Linux
 
 ```sh
-tar xzf inMic-for-BM800-0.0.1-linux.tar.gz
-cd inMic-for-BM800-0.0.1-linux
+tar xzf inMic-for-BM800-*-linux.tar.gz
+cd inMic-for-BM800-*-linux/
 ./inmic
 ```
 
@@ -46,11 +48,15 @@ Precisa de Ubuntu 22.04 ou equivalente mais novo, com PipeWire ou PulseAudio. O 
 
 No Linux, ele também vira o microfone padrão do sistema enquanto estiver ligado. Ao desligar ou fechar o inMic, o padrão anterior volta.
 
-## Limites da versão 0.0.1
+## Atualizações
 
-- Foi testada no Linux com um microfone simulado e, em parte, com um BM800 real. No Windows, o GitHub testou a instalação, a abertura da janela e a desinstalação, mas ninguém testou ainda com um microfone.
-- Os ajustes voltam ao padrão quando o programa fecha.
+Ao abrir, o inMic pergunta ao GitHub qual é a última versão. Se houver uma nova, o rodapé mostra **Atualizar**, com as novidades. Nada é baixado sem o seu clique, e o arquivo só é usado se conferir com a soma SHA-256 da release. Nenhum dado seu é enviado. A versão 0.0.1 ainda não tem essa função.
+
+## Limites
+
+- Os testes no Linux usaram um microfone simulado e, em parte, um BM800 real. No Windows, o GitHub testa a instalação, a janela, a atualização e a desinstalação, mas ninguém testou ainda com um microfone.
 - A voz chega aos outros programas com um atraso de cerca de 0,1 segundo.
+- As vozes prontas transformam a sua fala. O resultado muda de pessoa para pessoa.
 
 ## Compilar
 
@@ -68,6 +74,8 @@ cargo run --release
 | --- | --- |
 | `src/audio.rs`, `src/dsp.rs` | captura, ganho, mudo e medidor |
 | `src/voice.rs`, `src/effects.rs` | melhoria da voz e efeitos |
+| `src/character.rs` | vozes prontas |
+| `src/update.rs`, `src/store.rs` | atualização e ajustes guardados |
 | `src/virtual_mic.rs`, `src/live.rs` | microfone virtual e retorno ao vivo |
 | `src/recorder.rs`, `src/playback.rs`, `src/preview.rs` | gravar, ouvir e comparar |
 | `src/main.rs`, `src/tray.rs`, `src/brand.rs` | janela, bandeja e abertura |

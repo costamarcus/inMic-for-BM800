@@ -2,7 +2,7 @@
 
 use std::f32::consts::PI;
 
-use crate::voice::{Biquad, Shape};
+use crate::voice::{Biquad, Limiter, Shape};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(u8)]
@@ -68,8 +68,7 @@ pub struct Effects {
     line: Line,
     phase: f32,
     band: [Biquad; 4],
-    limiter: f32,
-    limiter_release: f32,
+    limiter: Limiter,
 }
 
 impl Effects {
@@ -85,8 +84,7 @@ impl Effects {
             line: Line::new((rate * 0.5) as usize),
             phase: 0.0,
             band: [high(0.541), high(1.307), low(0.541), low(1.307)],
-            limiter: 1.0,
-            limiter_release: 1.0 - (-1.0 / (0.08 * rate)).exp(),
+            limiter: Limiter::new(rate),
         }
     }
 
@@ -133,11 +131,7 @@ impl Effects {
                 (narrow * drive).tanh() / drive.sqrt() * 0.9
             }
         };
-        self.limiter += (1.0 - self.limiter) * self.limiter_release;
-        if y.abs() * self.limiter > 0.891 {
-            self.limiter = 0.891 / y.abs();
-        }
-        y * self.limiter * self.fade
+        self.limiter.run(y) * self.fade
     }
 
     /// Muda o tom lendo a memória em outra velocidade. Duas leituras, com meia
