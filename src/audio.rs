@@ -16,7 +16,7 @@ use crate::{
     recorder::{Feed, Recorder},
 };
 
-pub const DISCONNECTED: &str = "O microfone foi desconectado. Reconecte e clique em Atualizar.";
+pub const DISCONNECTED: &str = "O microfone foi desconectado. Reconecte e atualize a lista.";
 
 #[derive(Clone)]
 pub struct Mic {
@@ -57,7 +57,6 @@ pub fn default_id(host: &Host) -> Option<String> {
 pub struct Capture {
     pub stream: Stream,
     pub recorder: Recorder,
-    pub sample_rate: u32,
     errors: Receiver<String>,
 }
 
@@ -118,7 +117,7 @@ where
         )
         .map_err(explain)?;
     stream.play().map_err(explain)?;
-    Ok(Capture { stream, recorder, sample_rate: config.sample_rate, errors })
+    Ok(Capture { stream, recorder, errors })
 }
 
 fn explain(e: cpal::Error) -> String {

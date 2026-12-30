@@ -5,7 +5,7 @@ mod dsp;
 mod recorder;
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
@@ -15,9 +15,16 @@ use dsp::{GAIN_MAX_DB, GAIN_MIN_DB, Shared, linear_to_db};
 use eframe::egui::{self, Color32, RichText};
 use recorder::Event;
 
-const RED: Color32 = Color32::from_rgb(214, 64, 69);
-const YELLOW: Color32 = Color32::from_rgb(226, 178, 60);
-const GREEN: Color32 = Color32::from_rgb(70, 170, 105);
+const BACKGROUND: Color32 = Color32::from_rgb(17, 16, 31);
+const SURFACE: Color32 = Color32::from_rgb(35, 33, 60);
+const SURFACE_HOVER: Color32 = Color32::from_rgb(48, 45, 82);
+const PURPLE: Color32 = Color32::from_rgb(139, 82, 246);
+const BLUE: Color32 = Color32::from_rgb(64, 145, 255);
+const BLUE_DEEP: Color32 = Color32::from_rgb(42, 84, 190);
+const TEXT: Color32 = Color32::from_rgb(233, 231, 250);
+const SOFT: Color32 = Color32::from_rgb(168, 163, 204);
+const FAINT: Color32 = Color32::from_rgb(112, 107, 150);
+const ALERT: Color32 = Color32::from_rgb(255, 122, 162);
 const METER_FLOOR_DB: f32 = -60.0;
 
 fn main() -> eframe::Result {
@@ -31,11 +38,14 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([480.0, 440.0])
-            .with_min_inner_size([400.0, 400.0]),
+            .with_inner_size([360.0, 500.0])
+            .with_min_inner_size([320.0, 500.0]),
         ..Default::default()
     };
-    eframe::run_native("Microfone", options, Box::new(|_| Ok(Box::new(App::new()))))
+    eframe::run_native("Microfone", options, Box::new(|cc| {
+        theme(&cc.egui_ctx);
+        Ok(Box::new(App::new()))
+    }))
 }
 
 struct App {
@@ -186,139 +196,231 @@ impl App {
         }
     }
 
-    fn meter(&self, ui: &mut egui::Ui, muted: bool) {
-        let size = egui::vec2(ui.available_width(), 22.0);
-        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-        let p = ui.painter();
-        p.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
-        let color = match self.level_db {
-            _ if muted => Color32::GRAY,
-            l if l > -3.0 => RED,
-            l if l > -12.0 => YELLOW,
-            _ => GREEN,
-        };
-        let mut bar = rect;
-        bar.set_width(rect.width() * (1.0 - self.level_db / METER_FLOOR_DB));
-        p.rect_filled(bar, 4.0, color);
+    fn mic_menu(&mut self, ui: &mut egui::Ui) {
+        let current = self
+            .mics
+            .iter()
+            .find(|m| Some(&m.id) == self.selected.as_ref())
+            .map_or("Nenhum microfone encontrado".to_owned(), |m| m.name.clone());
+        let (mut chosen, mut refresh) = (None, false);
+        ui.add_enabled_ui(!self.recording, |ui| {
+            egui::ComboBox::from_id_salt("mic")
+                .width(ui.available_width())
+                .truncate()
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    for m in &self.mics {
+                        let on = Some(&m.id) == self.selected.as_ref();
+                        if ui.selectable_label(on, &m.name).clicked() && !on {
+                            chosen = Some(m.id.clone());
+                        }
+                    }
+                    ui.separator();
+                    refresh = ui.selectable_label(false, "Atualizar lista").clicked();
+                });
+        });
+        if refresh {
+            self.refresh();
+        } else if let Some(id) = chosen {
+            self.message = None;
+            self.select(id);
+        }
     }
+
+    /// Botão de gravar, com o nível do som desenhado como um anel em volta.
+    fn dial(&mut self, ui: &mut egui::Ui, muted: bool, clipping: bool) {
+        let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(188.0), egui::Sense::hover());
+        let center = rect.center();
+        let ring = 86.0;
+        let enabled = self.capture.is_some();
+        let button = egui::Rect::from_center_size(center, egui::Vec2::splat(116.0));
+        let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+        let response = ui.interact(button, ui.scope_id().with("gravar"), sense);
+        let label = if self.recording { "Parar gravação" } else { "Gravar" };
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, enabled, label)
+        });
+
+        // O anel começa embaixo à esquerda e dá três quartos de volta.
+        let level = 1.0 - self.level_db / METER_FLOOR_DB;
+        let point = |t: f32| {
+            let angle = std::f32::consts::PI * (0.75 + 1.5 * t);
+            center + ring * egui::Vec2::angled(angle)
+        };
+        let p = ui.painter();
+        const STEPS: usize = 120;
+        let track: Vec<_> = (0..=STEPS).map(|i| point(i as f32 / STEPS as f32)).collect();
+        p.add(egui::Shape::line(track, egui::Stroke::new(6.0, SURFACE)));
+        for i in 0..(level * STEPS as f32).round() as usize {
+            let t = i as f32 / STEPS as f32;
+            let color = match () {
+                _ if muted => FAINT,
+                _ if clipping => ALERT,
+                _ => BLUE.lerp_to_gamma(PURPLE, t),
+            };
+            // Os trechos se sobrepõem um pouco para o anel não ter emendas.
+            let end = point((t + 1.6 / STEPS as f32).min(1.0));
+            p.line_segment([point(t), end], egui::Stroke::new(6.0, color));
+        }
+
+        let fill = match () {
+            _ if !enabled => SURFACE,
+            _ if response.hovered() => PURPLE.lerp_to_gamma(Color32::WHITE, 0.12),
+            _ => PURPLE,
+        };
+        p.circle_filled(center, 58.0, fill);
+        if response.has_focus() {
+            p.circle_stroke(center, 64.0, egui::Stroke::new(2.0, BLUE));
+        }
+        let ink = if enabled { Color32::WHITE } else { FAINT };
+        if self.recording {
+            let square = egui::Rect::from_center_size(center, egui::Vec2::splat(30.0));
+            p.rect_filled(square, 6.0, ink);
+        } else {
+            p.circle_filled(center, 16.0, ink);
+        }
+        if response.on_hover_text(label).clicked() {
+            self.toggle_recording();
+        }
+    }
+
+    fn gain(&self, ui: &mut egui::Ui) {
+        let mut gain = self.shared.gain_db.get();
+        ui.horizontal(|ui| {
+            ui.label("Ganho");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let value = RichText::new(match gain {
+                    0.0 => "0 dB".to_owned(),
+                    g => format!("{g:+.1} dB"),
+                }).color(TEXT);
+                let reset = egui::Button::new(value).frame(false);
+                if ui.add(reset).on_hover_text("Clique para voltar a 0 dB").clicked() {
+                    gain = 0.0;
+                }
+            });
+        });
+        ui.spacing_mut().slider_width = ui.available_width();
+        ui.add(
+            egui::Slider::new(&mut gain, GAIN_MIN_DB..=GAIN_MAX_DB)
+                .step_by(0.5)
+                .show_value(false)
+                .trailing_fill(true),
+        );
+        self.shared.gain_db.set(gain);
+    }
+
+    fn actions(&mut self, ui: &mut egui::Ui, muted: bool) {
+        ui.columns(3, |cols| {
+            let wide = |ui: &mut egui::Ui, enabled: bool, text: &str, on: bool| {
+                let mut b = egui::Button::new(text).min_size(egui::vec2(ui.available_width(), 34.0));
+                if on {
+                    b = b.fill(BLUE_DEEP);
+                }
+                ui.vertical_centered(|ui| ui.add_enabled(enabled, b)).inner
+            };
+            let text = if muted { "Ativar" } else { "Silenciar" };
+            if wide(&mut cols[0], true, text, muted).clicked() {
+                self.shared.muted.store(!muted, Relaxed);
+            }
+            let last = self.last_saved.clone();
+            if wide(&mut cols[1], last.is_some(), "Ouvir", false)
+                .on_hover_text("Abre a última gravação")
+                .clicked()
+                && let Some(path) = last
+            {
+                self.open(&path);
+            }
+            if wide(&mut cols[2], true, "Pasta", false)
+                .on_hover_text(self.folder.display().to_string())
+                .clicked()
+            {
+                let folder = self.folder.clone();
+                match std::fs::create_dir_all(&folder) {
+                    Ok(()) => self.open(&folder),
+                    Err(e) => self.message = Some((format!("Não foi possível abrir: {e}"), true)),
+                }
+            }
+        });
+    }
+
+    fn open(&mut self, path: &Path) {
+        if let Err(e) = open::that_detached(path) {
+            self.message = Some((format!("Não foi possível abrir: {e}"), true));
+        }
+    }
+}
+
+fn theme(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.all_styles_mut(|style| {
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(12.0, 8.0);
+        for font in style.text_styles.values_mut() {
+            font.size = font.size.max(14.0);
+        }
+        let v = &mut style.visuals;
+        v.panel_fill = BACKGROUND;
+        v.window_fill = SURFACE;
+        v.window_stroke = egui::Stroke::NONE;
+        v.extreme_bg_color = SURFACE;
+        v.selection.bg_fill = BLUE_DEEP;
+        v.selection.stroke = egui::Stroke::new(1.0, TEXT);
+        let w = &mut v.widgets;
+        for (state, fill, text) in [
+            (&mut w.noninteractive, SURFACE, SOFT),
+            (&mut w.inactive, SURFACE, TEXT),
+            (&mut w.hovered, SURFACE_HOVER, Color32::WHITE),
+            (&mut w.active, SURFACE_HOVER, Color32::WHITE),
+            (&mut w.open, SURFACE_HOVER, Color32::WHITE),
+        ] {
+            state.weak_bg_fill = fill;
+            state.bg_fill = fill;
+            state.bg_stroke = egui::Stroke::NONE;
+            state.fg_stroke = egui::Stroke::new(1.0, text);
+            state.corner_radius = 10.into();
+            state.expansion = 0.0;
+        }
+        // Contorno visível para quem navega pelo teclado.
+        w.active.bg_stroke = egui::Stroke::new(1.5, BLUE);
+        w.hovered.bg_stroke = egui::Stroke::new(1.0, FAINT);
+    });
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.poll(ui.input(|i| i.stable_dt).min(0.2));
         ui.ctx().request_repaint_after(Duration::from_millis(33));
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 10.0;
-            ui.spacing_mut().button_padding = egui::vec2(12.0, 7.0);
-
-            ui.horizontal(|ui| {
-                let current = self
-                    .mics
-                    .iter()
-                    .find(|m| Some(&m.id) == self.selected.as_ref())
-                    .map_or("Nenhum microfone encontrado".to_owned(), |m| m.name.clone());
-                let mut chosen = None;
-                ui.add_enabled_ui(!self.recording, |ui| {
-                    egui::ComboBox::from_id_salt("mic")
-                        .width(ui.available_width() - 110.0)
-                        .truncate()
-                        .selected_text(current)
-                        .show_ui(ui, |ui| {
-                            for m in &self.mics {
-                                let on = Some(&m.id) == self.selected.as_ref();
-                                if ui.selectable_label(on, &m.name).clicked() && !on {
-                                    chosen = Some(m.id.clone());
-                                }
-                            }
-                        });
-                    if ui.button("Atualizar").clicked() {
-                        self.refresh();
-                    }
-                });
-                if let Some(id) = chosen {
-                    self.message = None;
-                    self.select(id);
-                }
-            });
-
-            let mut muted = self.shared.muted.load(Relaxed);
-            ui.horizontal(|ui| {
-                ui.label("Nível");
-                if muted {
-                    ui.colored_label(RED, "Mudo: a gravação fica em silêncio");
-                } else if self.clip_until.is_some_and(|t| t > Instant::now()) {
-                    ui.colored_label(RED, "Som estourando. Baixe o ganho.");
-                } else if self.capture.is_some() {
-                    ui.weak(format!("{:.0} dB", self.level_db));
-                }
-            });
-            self.meter(ui, muted);
-
-            ui.horizontal(|ui| {
-                ui.label("Ganho");
-                let mut gain = self.shared.gain_db.get();
-                ui.spacing_mut().slider_width = (ui.available_width() - 170.0).max(80.0);
-                let slider = egui::Slider::new(&mut gain, GAIN_MIN_DB..=GAIN_MAX_DB)
-                    .suffix(" dB")
-                    .fixed_decimals(1);
-                if ui.add(slider).changed() {
-                    self.shared.gain_db.set(gain);
-                }
-                if ui.button("Zerar").clicked() {
-                    self.shared.gain_db.set(0.0);
-                }
-            });
-
-            ui.horizontal(|ui| {
-                let text = if muted { "Ativar microfone" } else { "Silenciar" };
-                if ui.button(text).clicked() {
-                    muted = !muted;
-                    self.shared.muted.store(muted, Relaxed);
-                }
-                let (text, fill) = if self.recording {
-                    ("Parar gravação", ui.visuals().widgets.inactive.weak_bg_fill)
-                } else {
-                    ("Gravar", RED)
+        let muted = self.shared.muted.load(Relaxed);
+        let clipping = self.clip_until.is_some_and(|t| t > Instant::now());
+        let frame = egui::Frame::new().fill(BACKGROUND).inner_margin(24.0);
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            self.mic_menu(ui);
+            ui.add_space(20.0);
+            ui.vertical_centered(|ui| {
+                self.dial(ui, muted, clipping);
+                let seconds = match &self.capture {
+                    Some(c) if self.recording => c.recorder.seconds() as u64,
+                    _ => 0,
                 };
-                let text = RichText::new(text).strong().color(if self.recording {
-                    ui.visuals().strong_text_color()
-                } else {
-                    Color32::WHITE
+                let time = format!("{:02}:{:02}", seconds / 60, seconds % 60);
+                let color = if self.recording { TEXT } else { FAINT };
+                ui.label(RichText::new(time).size(28.0).color(color));
+                // Uma linha só para avisos; os que pedem ação vêm primeiro.
+                let (text, color) = match &self.message {
+                    Some((text, true)) => (text.as_str(), ALERT),
+                    _ if muted => ("Mudo: a gravação fica em silêncio", SOFT),
+                    _ if clipping => ("Som estourando. Baixe o ganho.", ALERT),
+                    Some((text, false)) => (text.as_str(), SOFT),
+                    None => ("", SOFT),
+                };
+                ui.allocate_ui(egui::vec2(ui.available_width(), 54.0), |ui| {
+                    ui.set_min_height(54.0);
+                    ui.label(RichText::new(text).color(color));
                 });
-                let button = egui::Button::new(text).fill(fill);
-                if ui.add_enabled(self.capture.is_some(), button).clicked() {
-                    self.toggle_recording();
-                }
-                if self.recording && let Some(c) = &self.capture {
-                    let s = c.recorder.seconds() as u64;
-                    ui.colored_label(RED, format!("Gravando {:02}:{:02}", s / 60, s % 60));
-                }
             });
-
-            ui.separator();
-            if let Some((text, is_error)) = &self.message {
-                let color = if *is_error { RED } else { GREEN };
-                ui.colored_label(color, text);
-            }
-            ui.horizontal(|ui| {
-                if let Some(path) = &self.last_saved
-                    && ui.button("Ouvir a última").clicked()
-                    && let Err(e) = open::that_detached(path)
-                {
-                    self.message = Some((format!("Não foi possível abrir: {e}"), true));
-                }
-                if ui.button("Abrir pasta").clicked() {
-                    let r = std::fs::create_dir_all(&self.folder)
-                        .and_then(|_| open::that_detached(&self.folder));
-                    if let Err(e) = r {
-                        self.message = Some((format!("Não foi possível abrir: {e}"), true));
-                    }
-                }
-            });
-            ui.weak(format!("Pasta: {}", self.folder.display()));
-            if let Some(c) = &self.capture {
-                ui.weak(format!("WAV mono, 24 bits, {} Hz", c.sample_rate));
-            }
+            self.gain(ui);
+            ui.add_space(12.0);
+            self.actions(ui, muted);
         });
     }
 
