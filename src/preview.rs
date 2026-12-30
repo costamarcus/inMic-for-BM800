@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering::Relaxed},
 };
 
-use cpal::{Host, Stream};
+use cpal::Stream;
 
 use crate::{
     audio::Capture,
@@ -34,7 +34,6 @@ impl Preview {
     pub fn poll(
         &mut self,
         capture: &mut Capture,
-        host: &Host,
         shared: &Arc<Shared>,
     ) -> Result<(), String> {
         let Self::Listening { sound, sample_rate } = self else { return Ok(()) };
@@ -47,7 +46,7 @@ impl Preview {
             let sound = std::mem::take(sound);
             let make =
                 |to| Player::new(sound, *sample_rate, to, shared.clone(), after.clone());
-            let stream = play(host, make, Arc::default())?;
+            let stream = play(make, Arc::default())?;
             *self = Self::Playing { _stream: stream, after };
         }
         Ok(())

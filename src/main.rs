@@ -258,7 +258,7 @@ impl App {
         }
         let Some(c) = &mut self.capture else { return };
         if let Some(p) = &mut self.preview
-            && let Err(e) = p.poll(c, &self.host, &self.shared)
+            && let Err(e) = p.poll(c, &self.shared)
         {
             self.preview = None;
             self.message = Some((e, true));
@@ -472,7 +472,7 @@ impl App {
             self.message = None;
             self.preview = None;
             self.playback = None;
-            match Monitor::start(&self.host, c) {
+            match Monitor::start(c) {
                 Ok(m) => self.monitor = Some(m),
                 Err(e) => self.message = Some((e, true)),
             }
@@ -606,7 +606,7 @@ impl App {
         }
         let Some(path) = &self.last_saved else { return };
         self.monitor = None;
-        match Playback::start(&self.host, path) {
+        match Playback::start(path) {
             Ok(p) => {
                 self.playback = Some(p);
                 self.message = None;

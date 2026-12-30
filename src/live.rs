@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering::Relaxed},
 };
 
-use cpal::{Host, Stream};
+use cpal::Stream;
 
 use crate::{
     audio::Capture,
@@ -23,12 +23,12 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    pub fn start(host: &Host, capture: &Capture) -> Result<Self, String> {
+    pub fn start(capture: &Capture) -> Result<Self, String> {
         let failed = Arc::new(AtomicBool::new(false));
         let (live, rate) = (capture.monitor.clone(), capture.sample_rate);
         // Reserva menor que a do microfone virtual, para o atraso incomodar menos.
         let make = |to| LiveSource::new(live, rate, to, 25);
-        Ok(Self { _stream: play(host, make, failed.clone())?, failed })
+        Ok(Self { _stream: play(make, failed.clone())?, failed })
     }
     pub fn failed(&self) -> bool {
         self.failed.load(Relaxed)

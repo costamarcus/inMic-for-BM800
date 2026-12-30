@@ -10,9 +10,11 @@ use std::{
 };
 
 use cpal::{
-    BufferSize, FromSample, Host, SampleFormat, SizedSample, Stream, StreamConfig,
+    BufferSize, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
+
+use crate::audio;
 
 /// Algo que fornece som em mono, uma amostra por vez.
 pub trait Source: Send + 'static {
@@ -24,11 +26,11 @@ pub trait Source: Send + 'static {
 /// Toca na saída padrão. `make` recebe a taxa da saída; `failed` é marcado se
 /// ela parar de funcionar, por exemplo ao desconectar o fone.
 pub fn play<S: Source>(
-    host: &Host,
     make: impl FnOnce(u32) -> S,
     failed: Arc<AtomicBool>,
 ) -> Result<Stream, String> {
-    let device = host.default_output_device().ok_or("Nenhuma saída de som encontrada.")?;
+    // Uma conexão por saída: o PulseAudio recusa tocar em dois lugares na mesma.
+    let device = audio::host().default_output_device().ok_or("Nenhuma saída de som encontrada.")?;
     play_on(&device, make, failed)
 }
 
@@ -134,7 +136,7 @@ pub struct Playback {
 }
 
 impl Playback {
-    pub fn start(host: &Host, path: &Path) -> Result<Self, String> {
+    pub fn start(path: &Path) -> Result<Self, String> {
         let progress = Arc::new(Progress::default());
         let failed = Arc::new(AtomicBool::new(false));
         let (samples, sample_rate) = read_in_background(path, progress.clone())?;
@@ -145,7 +147,7 @@ impl Playback {
             resampler: Resampler::new(sample_rate, to),
             tail: to * 3 / 10,
         };
-        let stream = play(host, make, failed.clone())?;
+        let stream = play(make, failed.clone())?;
         Ok(Self { _stream: stream, progress, failed, sample_rate })
     }
 
